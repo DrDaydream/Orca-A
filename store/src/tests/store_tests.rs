@@ -3,41 +3,39 @@ use super::*;
 use std::fs;
 
 #[test]
-fn database_progress_does_not_depend_on_polling_the_async_runtime() {
-    // A busy protocol runtime must not also suspend the database actor. Exercise
-    // the real store, including the atomic write acknowledgement, outside block_on.
+fn store_processes_writes_on_the_async_runtime() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let started_thread = Arc::new(AtomicBool::new(false));
+    let on_start = Arc::clone(&started_thread);
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || on_start.store(true, Ordering::SeqCst))
         .build()
         .unwrap();
-    let path = format!(".db_test_independent_actor_{}", std::process::id());
+    let path = format!(".db_test_runtime_put_{}", std::process::id());
     let _ = fs::remove_dir_all(&path);
-    let store = runtime.block_on(async { Store::new(&path).unwrap() });
-    let (sender, mut receiver) = oneshot::channel();
-    store
-        .channel
-        .try_send(StoreCommand::WriteBatchIfAbsent(
-            [(vec![4], vec![9])].iter().cloned().collect(),
-            sender,
-        ))
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let result = loop {
-        match receiver.try_recv() {
-            Ok(result) => break Some(result),
-            Err(oneshot::error::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            _ => break None,
-        }
-    };
-    drop(store);
-    drop(runtime);
-    assert_eq!(
-        result
-            .expect("database stalled behind the async runtime")
-            .unwrap(),
-        1
-    );
+    runtime.block_on(async {
+        let mut store = Store::new(&path).unwrap();
+        store.write(vec![4], vec![9]).await;
+        assert_eq!(store.read(vec![4]).await.unwrap(), Some(vec![9]));
+    });
+    assert!(!started_thread.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn failed_put_wakes_registered_readers() {
+    let path = format!(".db_test_read_only_put_{}", std::process::id());
+    let _ = fs::remove_dir_all(&path);
+    drop(rocksdb::DB::open_default(&path).unwrap());
+    let db = rocksdb::DB::open_for_read_only(&rocksdb::Options::default(), &path, false).unwrap();
+    let (notify, reader) = oneshot::channel();
+    let mut waiters = ReadWaiters::new();
+    waiters.entry(vec![4]).or_default().push_back(notify);
+    Store::put(&db, &mut waiters, vec![4], vec![9]);
+
+    assert_eq!(reader.await.unwrap().unwrap(), vec![9]);
+    assert!(db.get(&[4u8]).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -130,4 +128,35 @@ async fn immutable_batch_inserts_only_missing_values() {
     assert_eq!(store.read(vec![3]).await.unwrap(), Some(vec![30]));
     let duplicate = [(vec![1], vec![99])].iter().cloned().collect();
     assert_eq!(store.write_batch_if_absent(duplicate).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn restores_only_legacy_worker_receipts_before_primary_startup() {
+    let path = format!(".db_test_receipt_migration_{}", std::process::id());
+    let mut store = Store::new(&path).unwrap();
+    let digest = [7u8; 32];
+    let key = [digest.as_ref(), &2u32.to_le_bytes()].concat();
+    let old = [b"orca-worker-batch-v1/".as_ref(), &key].concat();
+    let metadata = [b"orca-proposal-header-v3/".as_ref(), digest.as_ref()].concat();
+    store.write(old, Vec::new()).await;
+    store.write(metadata, vec![1]).await;
+    store.migrate_worker_receipts().await.unwrap();
+    store.migrate_worker_receipts().await.unwrap();
+    assert_eq!(store.read(key).await.unwrap(), Some(Vec::new()));
+    let other_worker = [digest.as_ref(), &3u32.to_le_bytes()].concat();
+    assert_eq!(store.read(other_worker).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn primary_store_round_trips_values() {
+    let primary_path = format!(".db_test_primary_store_{}", std::process::id());
+    let _ = fs::remove_dir_all(&primary_path);
+
+    let mut primary = Store::new_primary(&primary_path).unwrap();
+    for i in 0u8..16 {
+        primary.write(vec![1, i], vec![3, i]).await;
+    }
+    for i in 0u8..16 {
+        assert_eq!(primary.read(vec![1, i]).await.unwrap(), Some(vec![3, i]));
+    }
 }

@@ -10,6 +10,139 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryInto;
 use std::fmt;
 
+// Shared ABA wire schema: the broadcaster needs the instance round for scheduling.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum BinaryValue {
+    Zero,
+    One,
+}
+
+impl BinaryValue {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Zero => 0,
+            Self::One => 1,
+        }
+    }
+}
+
+impl From<bool> for BinaryValue {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::One
+        } else {
+            Self::Zero
+        }
+    }
+}
+impl From<BinaryValue> for bool {
+    fn from(value: BinaryValue) -> Self {
+        value == BinaryValue::One
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum LockRule {
+    GoodObserved,
+    GoodAccepted,
+    DeferredObserved,
+    DeferredAccepted,
+    DeferredVirtual,
+    StrongLock,
+    VirtualLock,
+}
+
+/// References to authenticated GRBC headers. A two-hop vote names the
+/// intermediate strong parent as well, so missing evidence can be fetched.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LockWitness {
+    pub leader: Digest,
+    pub rule: LockRule,
+    pub paths: Vec<(Digest, Option<Digest>)>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum AbaPhase {
+    BVal,
+    Aux,
+    Decide,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum AbaMessageKind {
+    BVal(BinaryValue),
+    Aux(BinaryValue),
+    /// Sent after local decision; receivers require f+1 authenticated votes.
+    Decide(BinaryValue),
+    /// Value-one traffic carries independently checkable external validity.
+    Locked(AbaPhase, LockWitness),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AbaMessage {
+    pub instance: u64,
+    pub round: u64,
+    pub kind: AbaMessageKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConsensusNetworkMessage {
+    pub author: PublicKey,
+    pub payload: Vec<u8>,
+    pub signature: Signature,
+}
+
+impl ConsensusNetworkMessage {
+    pub async fn new(
+        payload: Vec<u8>,
+        author: PublicKey,
+        signature_service: &mut SignatureService,
+    ) -> Self {
+        let mut message = Self {
+            author,
+            payload,
+            signature: Signature::default(),
+        };
+        message.signature = signature_service.request_signature(message.digest()).await;
+        message
+    }
+
+    pub fn verify(&self, committee: &Committee) -> DagResult<()> {
+        ensure!(
+            committee.stake(&self.author) > 0,
+            DagError::UnknownAuthority(self.author)
+        );
+        self.signature
+            .verify(&self.digest(), &self.author)
+            .map_err(DagError::from)
+    }
+
+    pub fn verify_with_verifier(
+        &self,
+        committee: &Committee,
+        verifier: &SignatureVerifier,
+    ) -> DagResult<()> {
+        ensure!(
+            committee.stake(&self.author) > 0,
+            DagError::UnknownAuthority(self.author)
+        );
+        verifier
+            .verify(&self.signature, &self.digest(), &self.author)
+            .map_err(DagError::from)
+    }
+}
+
+impl Hash for ConsensusNetworkMessage {
+    fn digest(&self) -> Digest {
+        let mut hasher = Sha512::new();
+        hasher.update(b"orca-consensus-network-v1");
+        hasher.update(&self.author);
+        hasher.update((self.payload.len() as u64).to_le_bytes());
+        hasher.update(&self.payload);
+        Digest(hasher.finalize().as_slice()[..32].try_into().unwrap())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, Eq, PartialEq)]
 pub struct Header {
     pub author: PublicKey,
@@ -25,6 +158,14 @@ pub struct Header {
 }
 
 impl Header {
+    pub fn block_digest(&self) -> Digest {
+        let mut hasher = Sha512::new();
+        hasher.update(&self.id);
+        hasher.update(self.round.to_le_bytes());
+        hasher.update(&self.author);
+        Digest(hasher.finalize().as_slice()[..32].try_into().unwrap())
+    }
+
     pub async fn new(
         author: PublicKey,
         round: Round,
@@ -53,7 +194,7 @@ impl Header {
         }
     }
 
-    pub fn verify(&self, committee: &Committee) -> DagResult<()> {
+    fn verify_fields(&self, committee: &Committee) -> DagResult<()> {
         // Ensure the header id is well formed.
         ensure!(self.digest() == self.id, DagError::InvalidHeaderId);
 
@@ -62,12 +203,6 @@ impl Header {
             self.parents.is_disjoint(&self.weak_edges)
                 && self.parents.is_disjoint(&self.virtual_edges)
                 && self.weak_edges.is_disjoint(&self.virtual_edges),
-            DagError::MalformedHeader(self.id.clone())
-        );
-
-        let max_weak = committee.size().saturating_sub(1) / 3;
-        ensure!(
-            self.weak_edges.len() <= max_weak,
             DagError::MalformedHeader(self.id.clone())
         );
 
@@ -81,10 +216,28 @@ impl Header {
                 .worker(&self.author, &worker_id)
                 .map_err(|_| DagError::MalformedHeader(self.id.clone()))?;
         }
+        Ok(())
+    }
+
+    pub fn verify(&self, committee: &Committee) -> DagResult<()> {
+        self.verify_fields(committee)?;
 
         // Check the signature.
         self.signature
             .verify(&self.id, &self.author)
+            .map_err(DagError::from)
+    }
+
+    pub fn verify_with_verifier(
+        &self,
+        committee: &Committee,
+        verifier: &SignatureVerifier,
+    ) -> DagResult<()> {
+        self.verify_fields(committee)?;
+
+        // Check the signature using pre-decoded committee keys.
+        verifier
+            .verify(&self.signature, &self.id, &self.author)
             .map_err(DagError::from)
     }
 }
@@ -136,17 +289,14 @@ impl fmt::Display for Header {
     }
 }
 
-/// Bound the data portion so a complete proposal fits the network frame limit.
-pub const MAX_PROPOSAL_BYTES: usize = 4 * 1024 * 1024;
-/// Leave room for the message tag below the transport's 8 MiB frame limit.
-pub const MAX_PROPOSAL_WIRE_BYTES: u64 = 7 * 1024 * 1024;
-
+#[cfg(test)]
 pub fn batch_digest(bytes: &[u8]) -> Digest {
     Digest(Sha512::digest(bytes).as_slice()[..32].try_into().unwrap())
 }
 
-pub fn batch_key(digest: &Digest) -> Vec<u8> {
-    [b"orca-batch-v2/".as_ref(), digest.as_ref()].concat()
+/// Receipts identify the actual worker that retained these bytes.
+pub fn worker_batch_key(digest: &Digest, worker: WorkerId) -> Vec<u8> {
+    [digest.as_ref(), &worker.to_le_bytes()].concat()
 }
 
 #[cfg(test)] // Retired storage key, used only to check compatibility in tests.
@@ -154,10 +304,9 @@ pub fn grade_one_key(digest: &Digest) -> Vec<u8> {
     [b"orca-ready-v2/".as_ref(), digest.as_ref()].concat()
 }
 
-/// A signed Header published only after its complete payload is retained.
-/// A distinct prefix avoids interpreting legacy full proposals as headers.
+/// An authenticated header whose batch digests were confirmed by local workers.
 pub fn proposal_header_key(digest: &Digest) -> Vec<u8> {
-    [b"orca-proposal-header-v3/".as_ref(), digest.as_ref()].concat()
+    [b"orca-proposal-header-v4/".as_ref(), digest.as_ref()].concat()
 }
 
 pub fn local_votes_key(digest: &Digest) -> Vec<u8> {
@@ -167,31 +316,11 @@ pub fn local_votes_key(digest: &Digest) -> Vec<u8> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Proposal {
     pub header: Header,
-    #[serde(with = "crate::batch_bytes")]
-    pub batches: BTreeMap<Digest, Vec<u8>>,
 }
 
 impl Proposal {
     pub fn verify(&self, committee: &Committee) -> DagResult<()> {
-        self.header.verify(committee)?;
-        ensure!(
-            bincode::serialized_size(self)? <= MAX_PROPOSAL_WIRE_BYTES,
-            DagError::MalformedHeader(self.header.id.clone())
-        );
-        ensure!(
-            self.batches.len() == self.header.payload.len()
-                && self.batches.values().map(Vec::len).sum::<usize>() <= MAX_PROPOSAL_BYTES,
-            DagError::MalformedHeader(self.header.id.clone())
-        );
-        for digest in self.header.payload.keys() {
-            ensure!(
-                self.batches
-                    .get(digest)
-                    .map_or(false, |bytes| batch_digest(bytes) == *digest),
-                DagError::MalformedHeader(self.header.id.clone())
-            );
-        }
-        Ok(())
+        self.header.verify(committee)
     }
 
     pub fn block(&self) -> Certificate {
@@ -339,19 +468,35 @@ pub struct Certificate {
 pub enum ConsensusMessage {
     /// The proposer can enter this round after a strong-parent quorum formed.
     RoundAdvanced(Round),
+    /// Exact local proposer range. Intermediate rounds did not require own proposals.
+    ProposerJump {
+        from: Round,
+        to: Round,
+    },
     /// Complete author-signed data observed before DAG dependency validation or
     /// local GRBC delivery, for the experimental early commit/traversal path.
-    Observed(Header),
+    /// The attached digests are its authenticated virtual edges to the previous round's leader.
+    Observed(Header, Vec<Digest>),
+    /// Signed history recovered by exact digest for ancestry or active ABA
+    /// evidence. Recovery never creates a local GRBC instance or vote.
+    Recovered(Header, Vec<Digest>),
     GradeOne(Certificate),
     GradeTwo(Certificate),
+    Aba(PublicKey, Vec<u8>),
+    AbaBatch(PublicKey, Vec<Vec<u8>>),
 }
 
 #[derive(Debug)]
 pub enum ConsensusCommand {
+    /// Blocks admitted with complete causal history, in parent-first order.
+    Accepted(Vec<Certificate>),
+    /// Request the signed headers and local GRBC votes for exact block digests.
+    FetchBlocks(Round, Vec<Digest>),
     /// Actual local commit output: Core completes dependencies before GC.
     Cleanup(Certificate),
     /// A leader and the causal history committed with it, in output order.
     CleanupBatch(Vec<Certificate>),
+    AbaBroadcast(Vec<Vec<u8>>),
     LeaderRequest(Round, PublicKey),
 }
 
@@ -381,11 +526,7 @@ impl Certificate {
 
 impl Hash for Certificate {
     fn digest(&self) -> Digest {
-        let mut hasher = Sha512::new();
-        hasher.update(&self.header.id);
-        hasher.update(self.round().to_le_bytes());
-        hasher.update(&self.origin());
-        Digest(hasher.finalize().as_slice()[..32].try_into().unwrap())
+        self.header.block_digest()
     }
 }
 

@@ -1,10 +1,17 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::messages::{Certificate, GrbcPhase, GrbcVote, Header, Proposal};
+use bytes::Bytes;
 use config::{Authority, Committee, PrimaryAddresses, WorkerAddresses};
 use crypto::Hash as _;
 use crypto::{generate_keypair, PublicKey, SecretKey, Signature};
+use futures::sink::SinkExt as _;
+use futures::stream::StreamExt as _;
 use rand::rngs::StdRng;
 use rand::SeedableRng as _;
+use std::net::SocketAddr;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 impl PartialEq for GrbcVote {
     fn eq(&self, other: &Self) -> bool {
@@ -51,6 +58,32 @@ pub fn committee() -> Committee {
             })
             .collect(),
     }
+}
+
+// Fixture.
+pub fn committee_with_base_port(base_port: u16) -> Committee {
+    let mut committee = committee();
+    for authority in committee.authorities.values_mut() {
+        let primary = &mut authority.primary;
+
+        let port = primary.primary_to_primary.port();
+        primary.primary_to_primary.set_port(base_port + port);
+
+        let port = primary.worker_to_primary.port();
+        primary.worker_to_primary.set_port(base_port + port);
+
+        for worker in authority.workers.values_mut() {
+            let port = worker.primary_to_worker.port();
+            worker.primary_to_worker.set_port(base_port + port);
+
+            let port = worker.transactions.port();
+            worker.transactions.set_port(base_port + port);
+
+            let port = worker.worker_to_worker.port();
+            worker.worker_to_worker.set_port(base_port + port);
+        }
+    }
+    committee
 }
 
 // Fixture
@@ -116,9 +149,34 @@ pub fn votes(header: &Header, phase: GrbcPhase) -> Vec<GrbcVote> {
         .collect()
 }
 
-pub fn proposal() -> Proposal {
-    Proposal {
-        header: header(),
-        batches: Default::default(),
+// Fixture
+pub fn certificate(header: &Header) -> Certificate {
+    Certificate {
+        header: header.clone(),
+        votes: votes(&header, GrbcPhase::Ready)
+            .into_iter()
+            .map(|x| (x.author, x.signature))
+            .collect(),
     }
+}
+
+// Fixture
+pub fn listener(address: SocketAddr) -> JoinHandle<Bytes> {
+    tokio::spawn(async move {
+        let listener = TcpListener::bind(&address).await.unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let transport = Framed::new(socket, LengthDelimitedCodec::new());
+        let (mut writer, mut reader) = transport.split();
+        match reader.next().await {
+            Some(Ok(received)) => {
+                writer.send(Bytes::from("Ack")).await.unwrap();
+                received.freeze()
+            }
+            _ => panic!("Failed to receive network message"),
+        }
+    })
+}
+
+pub fn proposal() -> Proposal {
+    Proposal { header: header() }
 }

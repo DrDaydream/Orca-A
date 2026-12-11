@@ -56,7 +56,7 @@ async fn propose_payload() {
     let digest = Digest(name.0);
     let worker_id = 0;
     tx_our_digests
-        .send((digest.clone(), worker_id, 100))
+        .send((digest.clone(), worker_id))
         .await
         .unwrap();
 
@@ -110,46 +110,173 @@ async fn propose_grbc_edges() {
 }
 
 #[tokio::test]
-async fn payload_budget_keeps_remaining_batches_for_the_next_round() {
+async fn proposal_carries_seventy_eight_batch_references_as_header_metadata() {
     let (name, secret) = keys().pop().unwrap();
-    let (tx_parents, rx_parents) = channel(10);
-    let (tx_batches, rx_batches) = channel(10);
-    let (tx_headers, mut rx_headers) = channel(10);
+    let (_tx_parents, rx_parents) = channel(1);
+    let (tx_batches, rx_batches) = channel(78);
+    let (tx_headers, mut rx_headers) = channel(1);
     Proposer::spawn(
         name,
         &committee(),
         SignatureService::new(secret),
-        64,
-        50,
+        78 * 32,
+        1_000_000,
         rx_parents,
         rx_batches,
         tx_headers,
     );
-    let first = Digest([1; 32]);
-    let second = Digest([2; 32]);
-    tx_batches
-        .send((first.clone(), 0, MAX_PROPOSAL_BYTES / 2 + 1))
-        .await
-        .unwrap();
-    tx_batches
-        .send((second.clone(), 0, MAX_PROPOSAL_BYTES / 2 + 1))
-        .await
-        .unwrap();
-    let one = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+    for n in 0..78u8 {
+        tx_batches.send((Digest([n; 32]), 0)).await.unwrap();
+    }
+    let header = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(one.payload.len(), 1);
-    assert!(one.payload.contains_key(&first));
+    assert_eq!(header.payload.len(), 78);
+    header.verify(&committee()).unwrap();
+    let wire = bincode::serialize(&crate::primary::PrimaryMessage::Header(header.clone())).unwrap();
+    assert_eq!(&wire[4..], &bincode::serialize(&header).unwrap()[..]);
+    assert!(wire.len() < 4096);
+}
+
+#[tokio::test]
+async fn round_two_proposes_immediately_when_parents_and_batch_are_ready() {
+    let (name, secret) = keys().pop().unwrap();
+    let (tx_parents, rx_parents) = channel(4);
+    let (tx_batches, rx_batches) = channel(4);
+    let (tx_headers, mut rx_headers) = channel(4);
+
+    Proposer::spawn(
+        name,
+        &committee(),
+        SignatureService::new(secret),
+        /* header_size */ 1_000,
+        /* max_header_delay */ 60_000,
+        rx_parents,
+        rx_batches,
+        tx_headers,
+    );
+
+    // Move directly to round 2 by delivering round-1 parents before round 1 seals,
+    // plus one single 32-byte digest (< header_size) and huge max_header_delay.
+    let parent = Digest([11; 32]);
+    let batch = Digest([22; 32]);
     tx_parents
-        .send((vec![Digest([3; 32])], vec![], vec![], 1))
+        .send((vec![parent.clone()], Vec::new(), Vec::new(), 1))
         .await
         .unwrap();
-    let two = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+    tx_batches.send((batch.clone(), 0)).await.unwrap();
+
+    let header = tokio::time::timeout(Duration::from_millis(500), rx_headers.recv())
+        .await
+        .expect("Proposer should not idle behind max_header_delay once parents and batch are ready")
+        .unwrap();
+    assert_eq!(header.round, 2);
+    assert!(header.parents.contains(&parent));
+    assert_eq!(header.payload.get(&batch), Some(&0));
+}
+
+#[tokio::test]
+async fn leader_aware_wait_holds_for_observed_leader_and_releases_on_arrival() {
+    let (name, secret) = keys().pop().unwrap();
+    let (tx_parents, rx_parents) = channel(4);
+    let (tx_batches, rx_batches) = channel(4);
+    let (tx_headers, mut rx_headers) = channel(4);
+    let leader_wait = LeaderWaitHint::default();
+
+    Proposer::spawn_with_leader_wait(
+        name,
+        &committee(),
+        SignatureService::new(secret),
+        /* header_size */ 1_000,
+        /* max_header_delay */ 60_000,
+        rx_parents,
+        rx_batches,
+        tx_headers,
+        leader_wait.clone(),
+    );
+
+    // Core signals that round-1 leader was observed alive but is not yet in parents.
+    let p1 = Digest([31; 32]);
+    let leader_parent = Digest([32; 32]);
+    let batch = Digest([33; 32]);
+    leader_wait.update(1, true);
+    tx_parents
+        .send((vec![p1.clone()], Vec::new(), Vec::new(), 1))
+        .await
+        .unwrap();
+    tx_batches.send((batch.clone(), 0)).await.unwrap();
+
+    // Must briefly wait rather than immediately proposing without the leader.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), rx_headers.recv())
+            .await
+            .is_err(),
+        "Proposer should hold briefly while observed leader is still joining parents"
+    );
+
+    // Once the leader joins parents and Core clears the wait hint, propose immediately.
+    leader_wait.update(1, false);
+    tx_parents
+        .send((
+            vec![p1.clone(), leader_parent.clone()],
+            Vec::new(),
+            Vec::new(),
+            1,
+        ))
+        .await
+        .unwrap();
+
+    let header = tokio::time::timeout(Duration::from_millis(500), rx_headers.recv())
+        .await
+        .expect("Proposer did not release immediately when leader entered parents")
+        .unwrap();
+    assert_eq!(header.round, 2);
+    assert!(header.parents.contains(&p1));
+    assert!(header.parents.contains(&leader_parent));
+    assert_eq!(header.payload.get(&batch), Some(&0));
+}
+
+#[tokio::test]
+async fn proposer_caps_single_header_payload_and_carries_overflow_to_next_round() {
+    let (name, secret) = keys().pop().unwrap();
+    let (tx_parents, rx_parents) = channel(8);
+    let (tx_batches, rx_batches) = channel(32);
+    let (tx_headers, mut rx_headers) = channel(8);
+
+    // header_size = 64 => upper-limit of 2 batch digests per header (LemonShark bound).
+    Proposer::spawn(
+        name,
+        &committee(),
+        SignatureService::new(secret),
+        /* header_size */ 64,
+        /* max_header_delay */ 60_000,
+        rx_parents,
+        rx_batches,
+        tx_headers,
+    );
+
+    // Queue 3 batches before proposing round 1.
+    for i in 1u8..=3 {
+        tx_batches.send((Digest([i; 32]), 0)).await.unwrap();
+    }
+
+    let h1 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(two.round, 2);
-    assert_eq!(two.payload.len(), 1);
-    assert!(two.payload.contains_key(&second));
+    assert_eq!(h1.round, 1);
+    assert_eq!(h1.payload.len(), 2);
+
+    // Supply round-1 parents; the 3rd batch carries over cleanly into round 2.
+    tx_parents
+        .send((vec![Digest([100; 32])], Vec::new(), Vec::new(), 1))
+        .await
+        .unwrap();
+    let h2 = tokio::time::timeout(Duration::from_secs(2), rx_headers.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(h2.round, 2);
+    assert_eq!(h2.payload.len(), 1);
 }

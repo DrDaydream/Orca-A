@@ -1,10 +1,9 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::error::{DagError, DagResult};
-use crate::messages::{Certificate, GrbcPhase, Header};
+use crate::messages::{GrbcPhase, Header};
 use crate::verified_vote::VerifiedGrbcVote;
 use config::{Committee, Stake};
-use crypto::Hash as _;
-use crypto::{Digest, PublicKey};
+use crypto::PublicKey;
 use std::collections::HashSet;
 
 #[cfg(test)]
@@ -29,6 +28,13 @@ impl GrbcVotesAggregator {
         }
     }
 
+    pub fn contains(&self, phase: GrbcPhase, author: &PublicKey) -> bool {
+        match phase {
+            GrbcPhase::Echo => self.echoes.contains(author),
+            GrbcPhase::Ready => self.readies.contains(author),
+        }
+    }
+
     pub fn append(
         &mut self,
         vote: &VerifiedGrbcVote,
@@ -37,7 +43,7 @@ impl GrbcVotesAggregator {
     ) -> DagResult<bool> {
         ensure!(
             vote.id == header.id && vote.round == header.round && vote.origin == header.author,
-            DagError::UnexpectedGrbcVote(vote.id.clone())
+            DagError::UnexpectedGradeOneVote(vote.id.clone())
         );
         let (used, weight) = match vote.phase {
             GrbcPhase::Echo => (&mut self.echoes, &mut self.echo_weight),
@@ -48,43 +54,5 @@ impl GrbcVotesAggregator {
         }
         *weight += committee.stake(&vote.author);
         Ok(true)
-    }
-}
-
-/// Aggregate certificates and check if we reach a quorum.
-pub struct CertificatesAggregator {
-    weight: Stake,
-    certificates: Vec<Digest>,
-    used: HashSet<PublicKey>,
-}
-
-impl CertificatesAggregator {
-    pub fn new() -> Self {
-        Self {
-            weight: 0,
-            certificates: Vec::new(),
-            used: HashSet::new(),
-        }
-    }
-
-    pub fn append(
-        &mut self,
-        certificate: Certificate,
-        committee: &Committee,
-    ) -> DagResult<Option<Vec<Digest>>> {
-        let origin = certificate.origin();
-
-        // Ensure it is the first time this authority votes.
-        if !self.used.insert(origin) {
-            return Ok(None);
-        }
-
-        self.certificates.push(certificate.digest());
-        self.weight += committee.stake(&origin);
-        if self.weight >= committee.quorum_threshold() {
-            self.weight = 0; // Ensures quorum is only reached once.
-            return Ok(Some(self.certificates.drain(..).collect()));
-        }
-        Ok(None)
     }
 }

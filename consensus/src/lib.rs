@@ -990,9 +990,16 @@ impl Consensus {
                     continue;
                 }
             };
-            if let ConsensusMessage::RoundAdvanced(round) = message {
-                self.advance_commit_checks(round, &mut state).await;
-                continue;
+            match message {
+                ConsensusMessage::RoundAdvanced(round)
+                | ConsensusMessage::ProposerJump { to: round, .. } => {
+                    self.advance_commit_checks(round, &mut state).await;
+                    continue;
+                }
+                ConsensusMessage::Aba(_, _) | ConsensusMessage::AbaBatch(_, _) => {
+                    continue;
+                }
+                _ => {}
             }
             let (
                 observed_round,
@@ -1002,8 +1009,12 @@ impl Consensus {
                 promoted,
                 first_observation,
             ) = match message {
-                ConsensusMessage::RoundAdvanced(_) => unreachable!(),
-                ConsensusMessage::Observed(header) => {
+                ConsensusMessage::RoundAdvanced(_)
+                | ConsensusMessage::ProposerJump { .. }
+                | ConsensusMessage::Aba(_, _)
+                | ConsensusMessage::AbaBatch(_, _) => unreachable!(),
+                ConsensusMessage::Observed(header, _)
+                | ConsensusMessage::Recovered(header, _) => {
                     if header.round % 2 == 0 {
                         trace!("Observed valid pre-certificate block {:?}", header);
                     }

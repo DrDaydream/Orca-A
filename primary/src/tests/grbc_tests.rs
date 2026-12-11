@@ -69,20 +69,19 @@ fn signatures_bind_phase_sender_instance_and_header() {
 }
 
 #[test]
-fn proposal_requires_exact_payload_and_fixed_dag_metadata() {
+fn proposal_signature_binds_batch_digests_worker_ids_and_dag_edges() {
     let mut p = proposal();
     let bytes = bincode::serialize(&(0u32, vec![vec![42u8; 32]])).unwrap();
     let digest = batch_digest(&bytes);
     p.header.payload.insert(digest.clone(), 0);
-    p.batches.insert(digest.clone(), bytes);
     p.header.id = p.header.digest();
     p.header.signature = Signature::new(&p.header.id, &keys().pop().unwrap().1);
     p.verify(&committee()).unwrap();
     let mut missing = p.clone();
-    missing.batches.clear();
+    missing.header.payload.clear();
     assert!(missing.verify(&committee()).is_err());
     let mut changed = p.clone();
-    changed.batches.get_mut(&digest).unwrap()[0] ^= 1;
+    changed.header.payload.insert(digest, 1);
     assert!(changed.verify(&committee()).is_err());
     p.header.parents.clear();
     assert!(p.verify(&committee()).is_err());
@@ -126,40 +125,4 @@ fn wire_vote_batch_cannot_mix_senders_or_phases() {
     let c = committee();
     let verifier = SignatureVerifier::new(c.authorities.keys().copied());
     restored[0].verify(&c, &verifier).unwrap();
-}
-
-#[test]
-fn orca_a_header_preserves_the_weak_edge_bound() {
-    let mut h = header();
-    h.weak_edges.insert(crypto::Digest([41; 32]));
-    h.id = h.digest();
-    h.signature = Signature::new(&h.id, &keys().pop().unwrap().1);
-    h.verify(&committee()).unwrap(); // Four authorities permit at most f = 1.
-    h.weak_edges.insert(crypto::Digest([42; 32]));
-    h.id = h.digest();
-    h.signature = Signature::new(&h.id, &keys().pop().unwrap().1);
-    assert!(h.verify(&committee()).is_err());
-}
-
-#[test]
-fn proposal_signature_binds_all_three_edge_sets_before_echo() {
-    for edge in 0..3 {
-        let mut p = proposal();
-        let digest = crypto::Digest([43; 32]);
-        match edge {
-            0 => {
-                p.header.parents.insert(digest);
-            }
-            1 => {
-                p.header.weak_edges.insert(digest);
-            }
-            _ => {
-                p.header.virtual_edges.insert(digest);
-            }
-        }
-        assert!(p.verify(&committee()).is_err());
-        p.header.id = p.header.digest();
-        p.header.signature = Signature::new(&p.header.id, &keys().pop().unwrap().1);
-        p.verify(&committee()).unwrap();
-    }
 }

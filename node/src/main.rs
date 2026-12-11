@@ -88,7 +88,7 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
     };
 
     // Make the data store.
-    let store = if matches.subcommand_name() == Some("primary") {
+    let mut store = if matches.subcommand_name() == Some("primary") {
         Store::new_primary(store_path)
     } else {
         Store::new(store_path)
@@ -102,6 +102,10 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
     match matches.subcommand() {
         // Spawn the primary and consensus core.
         ("primary", _) => {
+            store
+                .migrate_worker_receipts()
+                .await
+                .context("Failed to migrate Narwhal worker receipts")?;
             let (tx_new_certificates, rx_new_certificates) = channel(CHANNEL_CAPACITY);
             let (tx_feedback, rx_feedback) = channel(CHANNEL_CAPACITY);
             Primary::spawn(
@@ -128,6 +132,14 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
                 .unwrap()
                 .parse::<WorkerId>()
                 .context("The worker id must be a positive integer")?;
+            #[cfg(feature = "benchmark")]
+            {
+                network::observe_transaction_port(
+                    committee.worker(&keypair.name, &id)?.transactions.port(),
+                );
+                log::info!("Benchmark latency instrumentation version 1");
+                log::info!("Benchmark worker batch format narwhal");
+            }
             Worker::spawn(keypair.name, id, committee, parameters, store);
         }
         _ => unreachable!(),

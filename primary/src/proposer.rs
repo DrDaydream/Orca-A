@@ -1,6 +1,6 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::adversary;
-use crate::messages::{Certificate, Header, MAX_PROPOSAL_BYTES, MAX_PROPOSAL_WIRE_BYTES};
+use crate::messages::{Certificate, Header};
 use crate::primary::{PrimaryWorkerMessage, Round};
 use bytes::Bytes;
 use config::{Committee, WorkerId};
@@ -10,13 +10,49 @@ use log::debug;
 #[cfg(feature = "benchmark")]
 use log::info;
 use network::{CancelHandler, ReliableSender};
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::time::{sleep, Duration, Instant};
 
 /// Strong parents, weak edges, virtual edges, and the completed round.
 pub type ProposerMessage = (Vec<Digest>, Vec<Digest>, Vec<Digest>, Round);
+
+/// Bounded grace window (in ms) to wait for an already-observed round leader to
+/// enter the strong parent set before proposing the next round without it.
+const DEFAULT_LEADER_WAIT_MS: u64 = 80;
+
+/// Shared hint from `Core` to `Proposer` indicating whether a parent round's
+/// designated leader has already been observed alive on the network but is not
+/// yet included in that round's strong parent set.
+#[derive(Clone, Default)]
+pub(crate) struct LeaderWaitHint(Arc<RwLock<HashMap<Round, bool>>>);
+
+impl LeaderWaitHint {
+    pub(crate) fn update(&self, round: Round, wait: bool) {
+        self.0
+            .write()
+            .expect("LeaderWaitHint lock poisoned")
+            .insert(round, wait);
+    }
+
+    pub(crate) fn should_wait(&self, round: Round) -> bool {
+        self.0
+            .read()
+            .expect("LeaderWaitHint lock poisoned")
+            .get(&round)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn clean(&self, gc_round: Round) {
+        self.0
+            .write()
+            .expect("LeaderWaitHint lock poisoned")
+            .retain(|round, _| *round >= gc_round);
+    }
+}
 
 #[cfg(test)]
 #[path = "tests/proposer_tests.rs"]
@@ -45,11 +81,15 @@ pub struct Proposer {
     header_size: usize,
     /// The maximum delay to wait for batches' digests.
     max_header_delay: u64,
+    /// Bounded wait for an observed parent-round leader before proposing without it.
+    leader_wait_delay: u64,
+    /// Hint updated by `Core` whenever a parent set is published or refreshed.
+    leader_wait: LeaderWaitHint,
 
     /// Receives the parents to include in the next header (along with their round number).
     rx_core: Receiver<ProposerMessage>,
     /// Receives the batches' digests from our workers.
-    rx_workers: Receiver<(Digest, WorkerId, usize)>,
+    rx_workers: Receiver<(Digest, WorkerId)>,
     /// Sends newly created headers to the `Core`.
     tx_core: Sender<Header>,
 
@@ -60,7 +100,7 @@ pub struct Proposer {
     last_weak_edges: Vec<Digest>,
     last_virtual_edges: Vec<Digest>,
     /// Holds the batches' digests waiting to be included in the next header.
-    digests: VecDeque<(Digest, WorkerId, usize)>,
+    digests: Vec<(Digest, WorkerId)>,
     /// Keeps track of the size (in bytes) of batches' digests that we received so far.
     payload_size: usize,
 }
@@ -74,8 +114,33 @@ impl Proposer {
         header_size: usize,
         max_header_delay: u64,
         rx_core: Receiver<ProposerMessage>,
-        rx_workers: Receiver<(Digest, WorkerId, usize)>,
+        rx_workers: Receiver<(Digest, WorkerId)>,
         tx_core: Sender<Header>,
+    ) {
+        Self::spawn_with_leader_wait(
+            name,
+            committee,
+            signature_service,
+            header_size,
+            max_header_delay,
+            rx_core,
+            rx_workers,
+            tx_core,
+            LeaderWaitHint::default(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_leader_wait(
+        name: PublicKey,
+        committee: &Committee,
+        signature_service: SignatureService,
+        header_size: usize,
+        max_header_delay: u64,
+        rx_core: Receiver<ProposerMessage>,
+        rx_workers: Receiver<(Digest, WorkerId)>,
+        tx_core: Sender<Header>,
+        leader_wait: LeaderWaitHint,
     ) {
         let mut leader_schedule: Vec<_> = committee.authorities.keys().cloned().collect();
         leader_schedule.sort();
@@ -87,6 +152,10 @@ impl Proposer {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
+        let leader_wait_delay = std::env::var("ORCA_LEADER_WAIT_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_LEADER_WAIT_MS);
         let worker_addresses = committee
             .our_workers(&name)
             .expect("Our public key or worker id is not in the committee")
@@ -111,6 +180,8 @@ impl Proposer {
                 signature_service,
                 header_size,
                 max_header_delay,
+                leader_wait_delay,
+                leader_wait,
                 rx_core,
                 rx_workers,
                 tx_core,
@@ -118,7 +189,7 @@ impl Proposer {
                 last_parents: genesis,
                 last_weak_edges: Vec::new(),
                 last_virtual_edges: Vec::new(),
-                digests: VecDeque::with_capacity(2 * header_size),
+                digests: Vec::with_capacity(2 * header_size),
                 payload_size: 0,
             }
             .run()
@@ -169,43 +240,69 @@ impl Proposer {
             .await;
     }
 
-    async fn make_header(&mut self) {
-        let mut payload = std::collections::BTreeMap::new();
-        let mut bytes = 0;
-        let parents = self.last_parents.drain(..).collect();
-        let weak_edges = self.last_weak_edges.drain(..).collect();
-        let virtual_edges = self.last_virtual_edges.drain(..).collect();
-        let skeleton = Header {
-            author: self.name,
-            round: self.round,
-            parents,
-            weak_edges,
-            virtual_edges,
-            ..Header::default()
-        };
-        // Empty batches map adds its u64 count. Each entry then contributes
-        // 36 bytes to the header and 40 bytes plus data to the batches map.
-        let mut wire_bytes = bincode::serialized_size(&skeleton).unwrap() + 8;
-        while let Some((_, _, size)) = self.digests.front() {
-            if bytes + size > MAX_PROPOSAL_BYTES
-                || wire_bytes + *size as u64 + 76 > MAX_PROPOSAL_WIRE_BYTES
-            {
-                break;
-            }
-            let (digest, worker, size) = self.digests.pop_front().unwrap();
-            self.payload_size -= digest.size();
-            bytes += size;
-            wire_bytes += size as u64 + 76;
-            payload.insert(digest, worker);
+    async fn apply_parents(
+        &mut self,
+        parents: Vec<Digest>,
+        weak_edges: Vec<Digest>,
+        virtual_edges: Vec<Digest>,
+        round: Round,
+    ) {
+        let next = round + 1;
+        if next < self.round || (next == self.round && self.last_parents.is_empty()) {
+            return;
         }
-        // Freeze every edge and payload digest before the first network message.
+        if next > self.round {
+            self.enter_round(next).await;
+            debug!("Dag moved to round {}", self.round);
+        }
+
+        // Signal that we have enough parent certificates to propose a new header.
+        self.last_parents = parents;
+        self.last_weak_edges = weak_edges;
+        self.last_virtual_edges = virtual_edges;
+    }
+
+    fn max_batches_per_header(&self) -> usize {
+        if self.header_size == 0 {
+            return usize::MAX;
+        }
+        // LemonShark Appendix E.2: cap each block at `header_size` bytes (~32 batches for 1000B).
+        self.header_size.saturating_add(31) / 32
+    }
+
+    fn drain_worker_digests(&mut self, drain_to_cap: bool) {
+        let cap = self.max_batches_per_header();
+        while self.digests.len() < cap && (drain_to_cap || self.payload_size < self.header_size) {
+            match self.rx_workers.try_recv() {
+                Ok((digest, worker_id)) => {
+                    #[cfg(feature = "benchmark")]
+                    info!(
+                        "Benchmark proposer received batch {:?} worker {}",
+                        digest, worker_id
+                    );
+                    self.payload_size += digest.size();
+                    self.digests.push((digest, worker_id));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    async fn make_header(&mut self) {
+        // Cap each header's payload at `header_size` so a transient stall cannot
+        // snowball into oversized headers with dozens of missing-batch dependencies.
+        let take = self.digests.len().min(self.max_batches_per_header());
+        let batch: Vec<_> = self.digests.drain(..take).collect();
+        self.payload_size = self.digests.iter().map(|(d, _)| d.size()).sum();
+
+        // Make a new header.
         let header = Header::new(
             self.name,
             self.round,
-            payload,
-            skeleton.parents,
-            skeleton.weak_edges,
-            skeleton.virtual_edges,
+            batch.into_iter().collect(),
+            self.last_parents.drain(..).collect(),
+            self.last_weak_edges.drain(..).collect(),
+            self.last_virtual_edges.drain(..).collect(),
             &mut self.signature_service,
         )
         .await;
@@ -238,17 +335,73 @@ impl Proposer {
 
         let timer = sleep(Duration::from_millis(self.max_header_delay));
         tokio::pin!(timer);
+        let leader_timer = sleep(Duration::from_millis(0));
+        tokio::pin!(leader_timer);
+        let profile_timer = sleep(Duration::from_millis(0));
+        tokio::pin!(profile_timer);
+        let mut waiting_for_leader = false;
+        let mut leader_wait_armed_round: Round = 0;
+        let mut waiting_for_profile = false;
+        let mut profile_delay_armed_round: Round = 0;
 
         loop {
-            // Check if we can propose a new header. We propose a new header when one of the following
-            // conditions is met:
-            // 1. We have a quorum of certificates from the previous round and enough batches' digests;
-            // 2. We have a quorum of certificates from the previous round and the specified maximum
-            // inter-header delay has passed.
+            // Check if we can propose a new header. We propose when we have a quorum of
+            // parent certificates (and are not inside the bounded leader grace window) and:
+            // 1. We collected `header_size` bytes of batch digests;
+            // 2. A completed DAG round (`round > 1`) already has local batch digests ready
+            //    (decoupled from `max_header_delay` so batches do not idle behind the timer);
+            // 3. The `max_header_delay` timer elapsed (keeps empty/low-load DAG rounds alive).
             let enough_parents = !self.last_parents.is_empty();
             let enough_digests = self.payload_size >= self.header_size;
+            let has_digests = !self.digests.is_empty();
             let timer_expired = timer.is_elapsed();
-            if (timer_expired || enough_digests) && enough_parents {
+
+            if enough_parents && !self.silent && self.round > 1 && self.leader_wait_delay > 0 {
+                let parent_round = self.round - 1;
+                if !self.leader_wait.should_wait(parent_round) {
+                    waiting_for_leader = false;
+                } else if leader_wait_armed_round != self.round {
+                    leader_wait_armed_round = self.round;
+                    waiting_for_leader = true;
+                    leader_timer
+                        .as_mut()
+                        .reset(Instant::now() + Duration::from_millis(self.leader_wait_delay));
+                } else if waiting_for_leader && leader_timer.is_elapsed() {
+                    waiting_for_leader = false;
+                }
+            } else {
+                waiting_for_leader = false;
+            }
+
+            let ready_to_propose = enough_parents
+                && !waiting_for_leader
+                && (timer_expired
+                    || enough_digests
+                    || (!self.silent && self.round > 1 && has_digests));
+
+            if ready_to_propose && !self.silent {
+                if profile_delay_armed_round != self.round {
+                    profile_delay_armed_round = self.round;
+                    if let Some(delay_ms) = adversary::proposal_delay_ms(self.name, self.round) {
+                        debug!(
+                            "BENCH_PROPOSAL_DELAY round={} delay_ms={}",
+                            self.round, delay_ms
+                        );
+                        profile_timer
+                            .as_mut()
+                            .reset(Instant::now() + Duration::from_millis(delay_ms));
+                        waiting_for_profile = true;
+                    } else {
+                        waiting_for_profile = false;
+                    }
+                } else if waiting_for_profile && profile_timer.is_elapsed() {
+                    waiting_for_profile = false;
+                }
+            } else if !enough_parents || self.silent {
+                waiting_for_profile = false;
+            }
+
+            if ready_to_propose && !waiting_for_profile {
                 if self.silent {
                     // Consume this round's parent set so an elapsed timer does
                     // not spin. Keep payload digests for the next round.
@@ -256,33 +409,44 @@ impl Proposer {
                     self.last_weak_edges.clear();
                     self.last_virtual_edges.clear();
                 } else {
+                    // Drain any immediately ready batch digests up to the burst cap so
+                    // transient stalls clear in one round instead of snowballing E2E delay.
+                    self.drain_worker_digests(true);
                     // Make a new header.
                     self.make_header().await;
                 }
 
-                // Reschedule the timer.
+                waiting_for_leader = false;
+                waiting_for_profile = false;
+                // Reschedule the timer and re-evaluate loop state before polling select!.
                 let deadline = Instant::now() + Duration::from_millis(self.max_header_delay);
                 timer.as_mut().reset(deadline);
+                continue;
             }
 
             tokio::select! {
                 Some((parents, weak_edges, virtual_edges, round)) = self.rx_core.recv() => {
-                    if round < self.round {
-                        continue;
+                    let prev_round = self.round;
+                    self.apply_parents(parents, weak_edges, virtual_edges, round).await;
+                    while let Ok((parents, weak_edges, virtual_edges, round)) = self.rx_core.try_recv() {
+                        self.apply_parents(parents, weak_edges, virtual_edges, round).await;
                     }
-
-                    // Advance to the next round.
-                    self.enter_round(round + 1).await;
-                    debug!("Dag moved to round {}", self.round);
-
-                    // Signal that we have enough parent certificates to propose a new header.
-                    self.last_parents = parents;
-                    self.last_weak_edges = weak_edges;
-                    self.last_virtual_edges = virtual_edges;
+                    if self.round > prev_round {
+                        waiting_for_profile = false;
+                    }
                 }
-                Some((digest, worker_id, size)) = self.rx_workers.recv() => {
+                Some((digest, worker_id)) = self.rx_workers.recv() => {
+                    #[cfg(feature = "benchmark")]
+                    info!("Benchmark proposer received batch {:?} worker {}", digest, worker_id);
                     self.payload_size += digest.size();
-                    self.digests.push_back((digest, worker_id, size));
+                    self.digests.push((digest, worker_id));
+                    self.drain_worker_digests(false);
+                }
+                () = &mut leader_timer, if waiting_for_leader => {
+                    waiting_for_leader = false;
+                }
+                () = &mut profile_timer, if waiting_for_profile => {
+                    waiting_for_profile = false;
                 }
                 () = &mut timer, if !timer_expired => {
                     // Nothing to do.

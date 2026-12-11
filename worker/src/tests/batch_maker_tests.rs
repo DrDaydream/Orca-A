@@ -10,6 +10,7 @@ async fn make_batch() {
     let (tx_transaction, rx_transaction) = channel(1);
     let (tx_message, mut rx_message) = channel(1);
     let (_tx_batch_silent, rx_batch_silent) = watch::channel((0, false));
+    let dummy_addresses = vec![(PublicKey::default(), "127.0.0.1:0".parse().unwrap())];
 
     // Spawn a `BatchMaker` instance.
     BatchMaker::spawn(
@@ -18,6 +19,7 @@ async fn make_batch() {
         rx_transaction,
         rx_batch_silent,
         tx_message,
+        /* workers_addresses */ dummy_addresses,
     );
 
     // Send enough transactions to seal a batch.
@@ -26,7 +28,7 @@ async fn make_batch() {
 
     // Ensure the batch is as expected.
     let expected_batch = vec![transaction(), transaction()];
-    let batch = rx_message.recv().await.unwrap();
+    let QuorumWaiterMessage { batch, handlers: _ } = rx_message.recv().await.unwrap();
     match bincode::deserialize(&batch).unwrap() {
         WorkerMessage::Batch(batch) => assert_eq!(batch, expected_batch),
         _ => panic!("Unexpected message"),
@@ -38,6 +40,7 @@ async fn batch_timeout() {
     let (tx_transaction, rx_transaction) = channel(1);
     let (tx_message, mut rx_message) = channel(1);
     let (_tx_batch_silent, rx_batch_silent) = watch::channel((0, false));
+    let dummy_addresses = vec![(PublicKey::default(), "127.0.0.1:0".parse().unwrap())];
 
     // Spawn a `BatchMaker` instance.
     BatchMaker::spawn(
@@ -46,6 +49,7 @@ async fn batch_timeout() {
         rx_transaction,
         rx_batch_silent,
         tx_message,
+        /* workers_addresses */ dummy_addresses,
     );
 
     // Do not send enough transactions to seal a batch..
@@ -53,7 +57,7 @@ async fn batch_timeout() {
 
     // Ensure the batch is as expected.
     let expected_batch = vec![transaction()];
-    let batch = rx_message.recv().await.unwrap();
+    let QuorumWaiterMessage { batch, handlers: _ } = rx_message.recv().await.unwrap();
     match bincode::deserialize(&batch).unwrap() {
         WorkerMessage::Batch(batch) => assert_eq!(batch, expected_batch),
         _ => panic!("Unexpected message"),
@@ -65,8 +69,16 @@ async fn silent_batch_maker_resumes_without_dropping_transactions() {
     let (tx_transaction, rx_transaction) = channel(2);
     let (tx_message, mut rx_message) = channel(1);
     let (tx_batch_silent, rx_batch_silent) = watch::channel((1, true));
+    let dummy_addresses = vec![(PublicKey::default(), "127.0.0.1:0".parse().unwrap())];
 
-    BatchMaker::spawn(200, 20, rx_transaction, rx_batch_silent, tx_message);
+    BatchMaker::spawn(
+        200,
+        20,
+        rx_transaction,
+        rx_batch_silent,
+        tx_message,
+        dummy_addresses,
+    );
 
     tx_transaction.send(transaction()).await.unwrap();
     tx_transaction.send(transaction()).await.unwrap();
@@ -75,40 +87,13 @@ async fn silent_batch_maker_resumes_without_dropping_transactions() {
         .is_err());
 
     tx_batch_silent.send((2, false)).unwrap();
-    let batch = timeout(Duration::from_millis(200), rx_message.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    match bincode::deserialize(&batch).unwrap() {
-        WorkerMessage::Batch(batch) => assert_eq!(batch, vec![transaction(), transaction()]),
-        _ => panic!("Unexpected message"),
-    }
-}
-
-#[tokio::test]
-async fn full_batches_fit_propose_and_preserve_transactions_across_splits() {
-    let (tx_transaction, rx_transaction) = channel(3);
-    let (tx_message, mut rx_message) = channel(3);
-    let (_tx_silent, rx_silent) = watch::channel((0, false));
-    BatchMaker::spawn(
-        primary::MAX_PROPOSAL_BYTES,
-        50,
-        rx_transaction,
-        rx_silent,
-        tx_message,
-    );
-    let transaction = vec![1; 3 * 1024 * 1024];
-    tx_transaction.send(transaction.clone()).await.unwrap();
-    tx_transaction.send(transaction.clone()).await.unwrap();
-    for _ in 0..2 {
-        let bytes = timeout(Duration::from_secs(2), rx_message.recv())
+    let QuorumWaiterMessage { batch, handlers: _ } =
+        timeout(Duration::from_millis(200), rx_message.recv())
             .await
             .unwrap()
             .unwrap();
-        assert!(bytes.len() <= primary::MAX_PROPOSAL_BYTES);
-        match bincode::deserialize(&bytes).unwrap() {
-            WorkerMessage::Batch(batch) => assert_eq!(batch, vec![transaction.clone()]),
-            _ => panic!("Unexpected message"),
-        }
+    match bincode::deserialize(&batch).unwrap() {
+        WorkerMessage::Batch(batch) => assert_eq!(batch, vec![transaction(), transaction()]),
+        _ => panic!("Unexpected message"),
     }
 }

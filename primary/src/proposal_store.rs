@@ -1,53 +1,86 @@
-//! Complete proposals on the wire, content-addressed batches and headers on disk.
-use crate::error::{DagError, DagResult};
-use crate::messages::{batch_key, proposal_header_key, Header, Proposal};
-use crypto::{Digest, Hash as _};
-use std::collections::BTreeMap;
+//! Storage for authenticated proposal headers. Transaction bytes live on workers.
+use crate::error::DagResult;
+use crate::messages::{proposal_header_key, Header};
+use crypto::Digest;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, RwLock};
 use store::Store;
 
-/// Caller must verify the complete proposal first. The header is also a marker
-/// that all referenced bytes were received: publish it atomically with the data.
-/// This marker says nothing about local READY, FINISH, or DAG validation.
+const STORED_HEADER_CACHE_CAPACITY: usize = 32_768;
+
+#[derive(Default)]
+struct StoredHeaderCacheState {
+    entries: HashSet<Digest>,
+    order: VecDeque<Digest>,
+}
+
+/// Bounded in-memory index of `block_digest`s whose signed `Header` has already
+/// been enqueued to RocksDB, avoiding redundant serialization and rewrites on
+/// replay or repair paths.
+#[derive(Clone, Default)]
+pub(crate) struct StoredHeaderCache(Arc<RwLock<StoredHeaderCacheState>>);
+
+impl StoredHeaderCache {
+    pub(crate) fn contains(&self, digest: &Digest) -> bool {
+        let guard = self.0.read().expect("StoredHeaderCache lock poisoned");
+        guard.entries.contains(digest)
+    }
+
+    pub(crate) fn insert(&self, digest: Digest) {
+        let mut guard = self.0.write().expect("StoredHeaderCache lock poisoned");
+        if guard.entries.insert(digest.clone()) {
+            guard.order.push_back(digest);
+            if guard.order.len() > STORED_HEADER_CACHE_CAPACITY {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.entries.remove(&oldest);
+                }
+            }
+        }
+    }
+}
+
+/// Queue the verified header before handing it to Core.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn store_verified_proposal(
     store: &mut Store,
-    proposal: Proposal,
+    header: Header,
 ) -> DagResult<Header> {
-    let digest = proposal.block().digest();
-    let Proposal { header, batches } = proposal;
-    let mut entries: BTreeMap<_, _> = batches
-        .into_iter()
-        .map(|(digest, bytes)| (batch_key(&digest), bytes))
-        .collect();
-    entries.insert(proposal_header_key(&digest), bincode::serialize(&header)?);
-    store.write_batch_if_absent(entries).await?;
+    store_verified_proposal_cached(store, header, None).await
+}
+
+/// Queue the verified header unless its `block_digest` is already recorded in `cache`.
+pub(crate) async fn store_verified_proposal_cached(
+    store: &mut Store,
+    header: Header,
+    cache: Option<&StoredHeaderCache>,
+) -> DagResult<Header> {
+    let digest = header.block_digest();
+    if cache.map_or(false, |c| c.contains(&digest)) {
+        return Ok(header);
+    }
+    let key = proposal_header_key(&digest);
+    let bytes = bincode::serialize(&header)?;
+    store.write(key, bytes).await;
+    if let Some(cache) = cache {
+        cache.insert(digest);
+    }
     Ok(header)
 }
 
-/// Only data transmission needs to assemble payload bytes. Dependency checks
-/// read the compact header marker directly.
-pub(crate) async fn assemble_proposal(store: &mut Store, header: Header) -> DagResult<Proposal> {
-    let mut batches = BTreeMap::new();
-    for digest in header.payload.keys() {
-        let bytes = store
-            .read(batch_key(digest))
-            .await?
-            .ok_or_else(|| DagError::MissingBatch(digest.clone()))?;
-        batches.insert(digest.clone(), bytes);
-    }
-    Ok(Proposal { header, batches })
-}
-
-pub(crate) async fn load_proposal(
-    store: &mut Store,
-    digest: &Digest,
-) -> DagResult<Option<Proposal>> {
-    match store.read(proposal_header_key(digest)).await? {
-        Some(bytes) => {
-            let header = bincode::deserialize(&bytes)?;
-            assemble_proposal(store, header).await.map(Some)
+pub(crate) async fn load_proposal(store: &mut Store, digest: &Digest) -> DagResult<Option<Header>> {
+    let bytes = match store.read(proposal_header_key(digest)).await? {
+        Some(bytes) => Some(bytes),
+        // Old primaries also stored signed headers. They can serve a repair,
+        // but the receiver still needs fresh receipts from its own workers.
+        None => {
+            store
+                .read([b"orca-proposal-header-v3/".as_ref(), digest.as_ref()].concat())
+                .await?
         }
-        None => Ok(None),
-    }
+    };
+    Ok(bytes
+        .map(|bytes| bincode::deserialize(&bytes))
+        .transpose()?)
 }
 
 #[cfg(test)]

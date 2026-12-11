@@ -5,7 +5,6 @@ use crate::vote_sender::VoteDispatch;
 use crypto::{Hash as _, Signature};
 use network::ReliableSender;
 use tokio::net::TcpListener;
-use tokio::time::Duration;
 
 #[tokio::test]
 async fn dependency_repair_with_local_payload_does_not_download_it_again() {
@@ -34,7 +33,6 @@ async fn dependency_repair_with_local_payload_does_not_download_it_again() {
     let payload = vec![7; 512 * 1024];
     let batch = batch_digest(&payload);
     p.header.payload.insert(batch.clone(), 0);
-    p.batches.insert(batch, payload);
     p.header.id = p.header.digest();
     p.header.signature = Signature::new(&p.header.id, &keys().pop().unwrap().1);
     p.verify(&committee()).unwrap();
@@ -43,10 +41,10 @@ async fn dependency_repair_with_local_payload_does_not_download_it_again() {
         Store::new(&format!(".db_test_vote_only_local_{}", std::process::id())).unwrap();
     let mut remote =
         Store::new(&format!(".db_test_vote_only_remote_{}", std::process::id())).unwrap();
-    store_verified_proposal(&mut local, p.clone())
+    store_verified_proposal(&mut local, p.header.clone())
         .await
         .unwrap();
-    store_verified_proposal(&mut remote, p.clone())
+    store_verified_proposal(&mut remote, p.header.clone())
         .await
         .unwrap();
     let vote = votes(&p.header, GrbcPhase::Echo).remove(1);
@@ -65,6 +63,7 @@ async fn dependency_repair_with_local_payload_does_not_download_it_again() {
         tx_remote_proposals: channel(10).0,
         in_flight: ProposalTracker::default(),
         tx_cert_requests,
+        vote_ingress: None,
     };
     let ingress = tokio::spawn(async move {
         let (socket, _) = requests.accept().await.unwrap();
@@ -152,12 +151,16 @@ async fn echo_and_ready_bypass_a_blocked_proposal_connection() {
     // Fill the bulk queue and deliberately never run its consumer.
     let first = proposal();
     let guard = in_flight.track(&first.header);
-    tx_remote_proposals.send((first, guard)).await.unwrap();
+    tx_remote_proposals
+        .send((first.header, guard))
+        .await
+        .unwrap();
     let handler = PrimaryReceiverHandler {
         tx_primary_messages,
         tx_remote_proposals,
         tx_cert_requests,
         in_flight: in_flight.clone(),
+        vote_ingress: None,
     };
     // Use the production handler, with an independent dispatch task per socket.
     let accept = tokio::spawn(async move {
@@ -181,14 +184,13 @@ async fn echo_and_ready_bypass_a_blocked_proposal_connection() {
     let batch = vec![42; 512 * 1024];
     let digest = batch_digest(&batch);
     p.header.payload.insert(digest.clone(), 0);
-    p.batches.insert(digest, batch);
     p.header.id = p.header.digest();
     p.header.signature = Signature::new(&p.header.id, &keys().pop().unwrap().1);
     p.verify(&committee()).unwrap();
     let ack = bulk_network
         .send(
             address,
-            Bytes::from(bincode::serialize(&PrimaryMessage::Proposal(p.clone())).unwrap()),
+            Bytes::from(bincode::serialize(&PrimaryMessage::Header(p.header.clone())).unwrap()),
         )
         .await;
     // The bulk handler ACKs its frame, then blocks on the full queue.
