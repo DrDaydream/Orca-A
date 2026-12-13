@@ -3,12 +3,15 @@ use config::{Committee, Stake};
 use crypto::Hash as _;
 use crypto::{Digest, PublicKey};
 use log::{debug, info, log_enabled, trace, warn};
-use primary::{Certificate, ConsensusCommand, ConsensusMessage, Round};
+use primary::{Certificate, ConsensusCommand, ConsensusMessage, GradeEnvelope, Round};
 use std::cmp::max;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::{self, Duration, Instant};
+
+mod grade_pipeline;
+use grade_pipeline::GradeInputs;
 
 const LEADER_RETRY_DELAY: Duration = Duration::from_millis(300);
 
@@ -77,9 +80,9 @@ struct State {
     observed: HashMap<Digest, Certificate>,
     /// O(1) lookup for an observed block selected by round and author.
     observed_by_round: HashMap<Round, HashMap<PublicKey, Digest>>,
-    /// Incrementally maintained strong-path transitive closure and reverse
-    /// dependency index. New ancestors propagate only to affected children.
-    strong_ancestors: HashMap<Digest, HashSet<Digest>>,
+    /// Bounded 2-hop strong ancestors (grandparents) and reverse parent->child
+    /// index for O(1) Rule-2 support tracking without unbounded transitive closure.
+    two_hop_ancestors: HashMap<Digest, HashSet<Digest>>,
     strong_children: HashMap<Digest, HashSet<Digest>>,
     /// Per-target support sets updated when a new edge/ancestor becomes known.
     observed_strong_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
@@ -201,7 +204,7 @@ impl State {
             ordered_digests,
             observed,
             observed_by_round,
-            strong_ancestors: HashMap::new(),
+            two_hop_ancestors: HashMap::new(),
             strong_children: HashMap::new(),
             observed_strong_support: HashMap::new(),
             dag_strong_support: HashMap::new(),
@@ -428,6 +431,7 @@ impl State {
     fn index_strong_paths(&mut self, certificate: &Certificate) -> HashSet<Round> {
         let digest = certificate.digest();
         let mut additions = HashSet::new();
+        let mut dirty = HashSet::new();
         for parent in &certificate.header.parents {
             self.observed_direct_support
                 .entry((certificate.round(), parent.clone()))
@@ -437,57 +441,58 @@ impl State {
                 .entry(parent.clone())
                 .or_default()
                 .insert(digest.clone());
-            additions.insert(parent.clone());
-            if let Some(ancestors) = self.strong_ancestors.get(parent) {
-                additions.extend(ancestors.iter().cloned());
+            if let Some(parent_block) = self.observed.get(parent) {
+                dirty.insert(parent_block.round());
+                additions.extend(parent_block.header.parents.iter().cloned());
             }
         }
-        self.propagate_strong_ancestors(digest, additions)
-    }
-
-    fn propagate_strong_ancestors(
-        &mut self,
-        source: Digest,
-        additions: HashSet<Digest>,
-    ) -> HashSet<Round> {
-        let mut pending = vec![(source, additions)];
-        let mut dirty = HashSet::new();
-        while let Some((digest, candidates)) = pending.pop() {
-            let ancestors = self.strong_ancestors.entry(digest.clone()).or_default();
-            let fresh: HashSet<_> = candidates
-                .into_iter()
-                .filter(|ancestor| ancestors.insert(ancestor.clone()))
-                .collect();
-            if fresh.is_empty() {
-                continue;
-            }
-            self.mark_fallback_digest_changed(&digest);
-            if let Some(block) = self.observed.get(&digest) {
-                let round = block.round();
-                let origin = block.origin();
-                for ancestor in &fresh {
-                    if let Some(target) = self.observed.get(ancestor) {
-                        dirty.insert(target.round());
-                    }
-                    self.observed_strong_support
-                        .entry((round, ancestor.clone()))
-                        .or_default()
-                        .insert(origin);
-                    if self.dag_digests.contains(&digest) {
-                        self.dag_strong_support
-                            .entry((round, ancestor.clone()))
-                            .or_default()
-                            .insert(origin);
-                    }
-                }
-            }
-            if let Some(children) = self.strong_children.get(&digest).cloned() {
-                for child in children {
-                    pending.push((child, fresh.clone()));
-                }
+        self.index_two_hop_ancestors(digest.clone(), additions, &mut dirty);
+        // A late intermediate affects its immediate children only (exact 2-hop
+        // strong paths for Rule 2). Deeper Rule-3 checks run bounded on-demand BFS.
+        if let Some(children) = self.strong_children.get(&digest).cloned() {
+            let parents: HashSet<_> = certificate.header.parents.iter().cloned().collect();
+            for child in children {
+                self.index_two_hop_ancestors(child, parents.clone(), &mut dirty);
             }
         }
         dirty
+    }
+
+    fn index_two_hop_ancestors(
+        &mut self,
+        digest: Digest,
+        additions: HashSet<Digest>,
+        dirty: &mut HashSet<Round>,
+    ) {
+        let ancestors = self.two_hop_ancestors.entry(digest.clone()).or_default();
+        let fresh: Vec<_> = additions
+            .into_iter()
+            .filter(|ancestor| ancestors.insert(ancestor.clone()))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.mark_fallback_digest_changed(&digest);
+        if let Some(block) = self.observed.get(&digest) {
+            let round = block.round();
+            let origin = block.origin();
+            let in_dag = self.dag_digests.contains(&digest);
+            for ancestor in fresh {
+                if let Some(target) = self.observed.get(&ancestor) {
+                    dirty.insert(target.round());
+                }
+                self.observed_strong_support
+                    .entry((round, ancestor.clone()))
+                    .or_default()
+                    .insert(origin);
+                if in_dag {
+                    self.dag_strong_support
+                        .entry((round, ancestor))
+                        .or_default()
+                        .insert(origin);
+                }
+            }
+        }
     }
 
     /// Rule 3 accepts verified GRBC data without waiting for grade 1/2. Insert
@@ -599,7 +604,7 @@ impl State {
         if round >= 3 {
             self.dirty_leaders.insert(round - 2);
         }
-        if let Some(ancestors) = self.strong_ancestors.get(&digest) {
+        if let Some(ancestors) = self.two_hop_ancestors.get(&digest) {
             for ancestor in ancestors {
                 self.dag_strong_support
                     .entry((round, ancestor.clone()))
@@ -711,7 +716,11 @@ impl State {
                 || certificate.round() + gc_depth >= last_committed_round
         });
         let observed_digests: HashSet<_> = self.observed.keys().cloned().collect();
-        self.strong_ancestors
+        self.observed_by_round.retain(|_, row| {
+            row.retain(|_, digest| observed_digests.contains(digest));
+            !row.is_empty()
+        });
+        self.two_hop_ancestors
             .retain(|digest, _| observed_digests.contains(digest));
         self.strong_children.retain(|digest, children| {
             children.retain(|child| observed_digests.contains(child));
@@ -904,6 +913,29 @@ impl Consensus {
             .run()
             .await;
         });
+    }
+
+    /// Production entry point with separate GradeOne/GradeTwo ingress channels
+    /// ordered via `GradeInputs`, matching Orca-B's ingress pipeline.
+    pub fn spawn_batch_with_grade_ingress(
+        committee: Committee,
+        gc_depth: Round,
+        rx_primary: Receiver<GradeEnvelope<ConsensusMessage>>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Vec<Certificate>>,
+        rx_grade_one: Receiver<GradeEnvelope<Certificate>>,
+        rx_grade_two: Receiver<GradeEnvelope<Certificate>>,
+    ) {
+        let (tx_merged, rx_merged) = mpsc::channel(1_000);
+        let mut grades = GradeInputs::new(rx_primary, rx_grade_one, rx_grade_two);
+        tokio::spawn(async move {
+            while let Some((message, _)) = grades.recv().await {
+                if tx_merged.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self::spawn_batch(committee, gc_depth, rx_merged, tx_primary, tx_output);
     }
 
     async fn run(&mut self) {
@@ -1343,9 +1375,15 @@ impl Consensus {
 
     /// Strong-path reachability over blocks observed in Dag union VDag.
     fn has_strong_path(&self, block: &Certificate, target: &Digest, state: &State) -> bool {
-        if let Some(ancestors) = state.strong_ancestors.get(&block.digest()) {
-            return ancestors.contains(target);
+        if block.header.parents.contains(target) {
+            return true;
         }
+        if let Some(ancestors) = state.two_hop_ancestors.get(&block.digest()) {
+            if ancestors.contains(target) {
+                return true;
+            }
+        }
+        let target_round = state.observed.get(target).map_or(0, Certificate::round);
         let mut pending: Vec<_> = block.header.parents.iter().cloned().collect();
         let mut visited = HashSet::new();
         while let Some(digest) = pending.pop() {
@@ -1356,7 +1394,9 @@ impl Consensus {
                 continue;
             }
             if let Some(parent) = Self::observed_certificate(&digest, state) {
-                pending.extend(parent.header.parents.iter().cloned());
+                if parent.round() > target_round {
+                    pending.extend(parent.header.parents.iter().cloned());
+                }
             }
         }
         false

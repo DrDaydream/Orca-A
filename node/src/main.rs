@@ -108,20 +108,31 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
                 .context("Failed to migrate Narwhal worker receipts")?;
             let (tx_new_certificates, rx_new_certificates) = channel(CHANNEL_CAPACITY);
             let (tx_feedback, rx_feedback) = channel(CHANNEL_CAPACITY);
-            Primary::spawn(
+            let (tx_leaders, mut rx_leaders) = channel::<primary::Header>(CHANNEL_CAPACITY);
+            let (tx_grade_one, rx_grade_one) = channel(CHANNEL_CAPACITY);
+            let (tx_grade_two, rx_grade_two) = channel(CHANNEL_CAPACITY);
+            tokio::spawn(async move {
+                while rx_leaders.recv().await.is_some() {}
+            });
+            Primary::spawn_with_grade_ingress(
                 keypair,
                 committee.clone(),
                 parameters.clone(),
                 store,
                 /* tx_consensus */ tx_new_certificates,
                 /* rx_consensus */ rx_feedback,
+                tx_leaders,
+                tx_grade_one,
+                tx_grade_two,
             );
-            Consensus::spawn_batch(
+            Consensus::spawn_batch_with_grade_ingress(
                 committee,
                 parameters.gc_depth,
                 /* rx_primary */ rx_new_certificates,
                 /* tx_primary */ tx_feedback,
                 tx_output,
+                rx_grade_one,
+                rx_grade_two,
             );
         }
 
