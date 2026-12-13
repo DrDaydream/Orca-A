@@ -1095,6 +1095,12 @@ impl Consensus {
                 }
                 rule_two_rounds.insert(observed_round);
             }
+            if !promoted.is_empty() {
+                let _ = self
+                    .tx_primary
+                    .send(ConsensusCommand::Accepted(promoted.clone()))
+                    .await;
+            }
             for block in promoted {
                 if self.directly_supports_previous_leader(&block, &state) {
                     rule_one_rounds.insert(block.round());
@@ -1673,7 +1679,13 @@ impl Consensus {
         loop {
             // Forced causal-history admission can unblock FINISH-delivered
             // descendants even when the triggering message is only Observed.
-            state.promote_ready();
+            let extra_promoted = state.promote_ready();
+            if !extra_promoted.is_empty() && state.commit_tx.is_some() {
+                let _ = self
+                    .tx_primary
+                    .send(ConsensusCommand::Accepted(extra_promoted))
+                    .await;
+            }
             let dirty: Vec<_> = state.dirty_leaders.drain().collect();
             for leader_round in dirty {
                 if !state.committed_leaders.contains(&leader_round)
