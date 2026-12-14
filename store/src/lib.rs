@@ -1,5 +1,7 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use std::collections::{HashMap, VecDeque};
+use rocksdb::{Direction, IteratorMode};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, Sender};
 use tokio::sync::oneshot;
 
@@ -12,9 +14,12 @@ type StoreResult<T> = Result<T, StoreError>;
 
 type Key = Vec<u8>;
 type Value = Vec<u8>;
+type ReadWaiters = HashMap<Key, VecDeque<oneshot::Sender<StoreResult<Value>>>>;
 
 pub enum StoreCommand {
     Write(Key, Value),
+    WriteBatchIfAbsent(BTreeMap<Key, Value>, oneshot::Sender<StoreResult<usize>>),
+    RestoreWorkerReceipts(oneshot::Sender<StoreResult<()>>),
     Read(Key, oneshot::Sender<StoreResult<Option<Value>>>),
     NotifyRead(Key, oneshot::Sender<StoreResult<Value>>),
 }
@@ -24,42 +29,173 @@ pub struct Store {
     channel: Sender<StoreCommand>,
 }
 
+const WORKER_STORE_CHANNEL_CAPACITY: usize = 100;
+const PRIMARY_STORE_CHANNEL_CAPACITY: usize = 100;
+
 impl Store {
+    /// Test-only actor injection for controlling storage acknowledgements.
+    #[cfg(feature = "test-utils")]
+    pub fn from_channel(channel: Sender<StoreCommand>) -> Self {
+        Self { channel }
+    }
+
+    /// Worker store uses RocksDB `open_default` and `tokio::spawn` with channel(100),
+    /// matching original Bullshark verbatim.
     pub fn new(path: &str) -> StoreResult<Self> {
-        let db = rocksdb::DB::open_default(path)?;
-        let mut obligations = HashMap::<_, VecDeque<oneshot::Sender<_>>>::new();
-        let (tx, mut rx) = channel(100);
+        Self::spawn_actor(rocksdb::DB::open_default(path)?, WORKER_STORE_CHANNEL_CAPACITY)
+    }
+
+    /// Primary store uses RocksDB `open_default` and `tokio::spawn` with channel(100), matching Bullshark.
+    pub fn new_primary(path: &str) -> StoreResult<Self> {
+        Self::spawn_actor(rocksdb::DB::open_default(path)?, PRIMARY_STORE_CHANNEL_CAPACITY)
+    }
+
+    fn spawn_actor(db: rocksdb::DB, channel_capacity: usize) -> StoreResult<Self> {
+        let mut obligations = ReadWaiters::new();
+        let (tx, mut rx) = channel(channel_capacity);
         tokio::spawn(async move {
+            let mut next_prune = Instant::now() + Duration::from_secs(1);
             while let Some(command) = rx.recv().await {
+                if !obligations.is_empty() && Instant::now() >= next_prune {
+                    obligations.retain(|_, waiters| {
+                        waiters.retain(|waiter| !waiter.is_closed());
+                        !waiters.is_empty()
+                    });
+                    next_prune = Instant::now() + Duration::from_secs(1);
+                }
                 match command {
                     StoreCommand::Write(key, value) => {
-                        let _ = db.put(&key, &value);
-                        if let Some(mut senders) = obligations.remove(&key) {
-                            while let Some(s) = senders.pop_front() {
-                                let _ = s.send(Ok(value.clone()));
-                            }
-                        }
+                        Self::put(&db, &mut obligations, key, value);
                     }
-                    StoreCommand::Read(key, sender) => {
-                        let response = db.get(&key);
-                        let _ = sender.send(response);
-                    }
-                    StoreCommand::NotifyRead(key, sender) => {
-                        let response = db.get(&key);
-                        match response {
-                            Ok(None) => obligations
-                                .entry(key)
-                                .or_insert_with(VecDeque::new)
-                                .push_back(sender),
-                            _ => {
-                                let _ = sender.send(response.map(|x| x.unwrap()));
-                            }
-                        }
-                    }
+                    other => Self::handle_non_write(&db, &mut obligations, other),
                 }
             }
         });
         Ok(Self { channel: tx })
+    }
+
+    fn handle_non_write(
+        db: &rocksdb::DB,
+        obligations: &mut ReadWaiters,
+        command: StoreCommand,
+    ) {
+        match command {
+            StoreCommand::WriteBatchIfAbsent(entries, sender) => {
+                // This actor owns every write, so the existence check and
+                // atomic batch cannot race with another writer.
+                let result = (|| -> StoreResult<BTreeMap<Key, Value>> {
+                    let mut batch = rocksdb::WriteBatch::default();
+                    let mut inserted = BTreeMap::new();
+                    for (key, value) in entries {
+                        // A pinned read avoids copying an existing payload.
+                        if db.get_pinned(&key)?.is_none() {
+                            batch.put(&key, &value);
+                            inserted.insert(key, value);
+                        }
+                    }
+                    if !inserted.is_empty() {
+                        db.write(batch)?;
+                    }
+                    Ok(inserted)
+                })();
+                match result {
+                    Ok(inserted) => {
+                        let count = inserted.len();
+                        // Publish notifications only after the entire
+                        // batch succeeds, including its metadata marker.
+                        for (key, value) in inserted {
+                            if let Some(senders) = obligations.remove(&key) {
+                                for waiter in senders {
+                                    let _ = waiter.send(Ok(value.clone()));
+                                }
+                            }
+                        }
+                        let _ = sender.send(Ok(count));
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                    }
+                }
+            }
+            StoreCommand::RestoreWorkerReceipts(sender) => {
+                let _ = sender.send(Self::restore_worker_receipts(db));
+            }
+            StoreCommand::Read(key, sender) => {
+                let response = db.get(&key);
+                let _ = sender.send(response);
+            }
+            StoreCommand::NotifyRead(key, sender) => {
+                let response = db.get(&key);
+                match response {
+                    Ok(None) => obligations
+                        .entry(key)
+                        .or_insert_with(VecDeque::new)
+                        .push_back(sender),
+                    _ => {
+                        let _ = sender.send(response.map(|x| x.unwrap()));
+                    }
+                }
+            }
+            StoreCommand::Write(..) => {
+                unreachable!("Write commands handled before non-write dispatch")
+            }
+        }
+    }
+
+
+    fn put(db: &rocksdb::DB, obligations: &mut ReadWaiters, key: Key, value: Value) {
+        if let Err(error) = db.put(&key, &value) {
+            log::error!(
+                "RocksDB write failed in {} for key {:?}: {}",
+                db.path().display(),
+                key,
+                error
+            );
+        }
+        // Like main, notify registered readers with the submitted value after each put attempt.
+        if let Some(mut senders) = obligations.remove(&key) {
+            while let Some(sender) = senders.pop_front() {
+                let _ = sender.send(Ok(value.clone()));
+            }
+        }
+    }
+
+    /// Upgrade the primary's receipt keys from the first digest-proposal release.
+    /// This command is enqueued before primary startup. Each chunk and the final marker
+    /// can be safely replayed if the process stops partway through the scan.
+    fn restore_worker_receipts(db: &rocksdb::DB) -> StoreResult<()> {
+        const PREFIX: &[u8] = b"orca-worker-batch-v1/";
+        const DONE: &[u8] = b"orca-narwhal-worker-receipts-migrated-v1";
+        if db.get_pinned(DONE)?.is_some() {
+            return Ok(());
+        }
+        let mut batch = rocksdb::WriteBatch::default();
+        let records = db.iterator(IteratorMode::From(PREFIX, Direction::Forward));
+        for item in records {
+            let (key, value) = item?;
+            if !key.starts_with(PREFIX) {
+                break;
+            }
+            let receipt = &key[PREFIX.len()..];
+            if receipt.len() == 36 && value.is_empty() {
+                batch.put(receipt, &[]);
+                if batch.len() == 4096 {
+                    db.write(batch)?;
+                    batch = rocksdb::WriteBatch::default();
+                }
+            }
+        }
+        batch.put(DONE, &[]);
+        db.write(batch)
+    }
+
+    pub async fn migrate_worker_receipts(&mut self) -> StoreResult<()> {
+        let (sender, receiver) = oneshot::channel();
+        self.channel
+            .send(StoreCommand::RestoreWorkerReceipts(sender))
+            .await
+            .expect("Failed to request worker receipt migration");
+        receiver.await.expect("Worker receipt migration stopped")
     }
 
     pub async fn write(&mut self, key: Key, value: Value) {
@@ -67,6 +203,7 @@ impl Store {
             panic!("Failed to send Write command to store: {}", e);
         }
     }
+
 
     pub async fn read(&mut self, key: Key) -> StoreResult<Option<Value>> {
         let (sender, receiver) = oneshot::channel();
@@ -76,6 +213,24 @@ impl Store {
         receiver
             .await
             .expect("Failed to receive reply to Read command from store")
+    }
+
+
+    /// Atomically insert missing immutable values and return the number inserted.
+    /// Existing values are neither copied out nor rewritten. Success acknowledges
+    /// RocksDB's write, using its default durability options (not an fsync).
+    pub async fn write_batch_if_absent(
+        &mut self,
+        entries: BTreeMap<Key, Value>,
+    ) -> StoreResult<usize> {
+        let (sender, receiver) = oneshot::channel();
+        self.channel
+            .send(StoreCommand::WriteBatchIfAbsent(entries, sender))
+            .await
+            .expect("Failed to send immutable batch to store");
+        receiver
+            .await
+            .expect("Failed to receive immutable write result")
     }
 
     pub async fn notify_read(&mut self, key: Key) -> StoreResult<Value> {

@@ -24,6 +24,9 @@ pub type DagResult<T> = Result<T, DagError>;
 
 #[derive(Debug, Error)]
 pub enum DagError {
+    #[error("The {0} header ingress closed")]
+    HeaderIngressClosed(&'static str),
+
     #[error("Invalid signature")]
     InvalidSignature(#[from] CryptoError),
 
@@ -38,6 +41,10 @@ pub enum DagError {
 
     #[error("Malformed header {0}")]
     MalformedHeader(Digest),
+
+    #[cfg(test)]
+    #[error("Missing stored batch {0}")]
+    MissingBatch(Digest),
 
     #[error("Received message from unknown authority {0}")]
     UnknownAuthority(PublicKey),

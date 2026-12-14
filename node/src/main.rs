@@ -88,7 +88,12 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
     };
 
     // Make the data store.
-    let store = Store::new(store_path).context("Failed to create a store")?;
+    let mut store = if matches.subcommand_name() == Some("primary") {
+        Store::new_primary(store_path)
+    } else {
+        Store::new(store_path)
+    }
+    .context("Failed to create a store")?;
 
     // Channels the sequence of certificates.
     let (tx_output, rx_output) = channel(CHANNEL_CAPACITY);
@@ -97,22 +102,37 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
     match matches.subcommand() {
         // Spawn the primary and consensus core.
         ("primary", _) => {
+            store
+                .migrate_worker_receipts()
+                .await
+                .context("Failed to migrate Narwhal worker receipts")?;
             let (tx_new_certificates, rx_new_certificates) = channel(CHANNEL_CAPACITY);
             let (tx_feedback, rx_feedback) = channel(CHANNEL_CAPACITY);
-            Primary::spawn(
+            let (tx_leaders, mut rx_leaders) = channel::<primary::Header>(CHANNEL_CAPACITY);
+            let (tx_grade_one, rx_grade_one) = channel(CHANNEL_CAPACITY);
+            let (tx_grade_two, rx_grade_two) = channel(CHANNEL_CAPACITY);
+            tokio::spawn(async move {
+                while rx_leaders.recv().await.is_some() {}
+            });
+            Primary::spawn_with_grade_ingress(
                 keypair,
                 committee.clone(),
                 parameters.clone(),
                 store,
                 /* tx_consensus */ tx_new_certificates,
                 /* rx_consensus */ rx_feedback,
+                tx_leaders,
+                tx_grade_one,
+                tx_grade_two,
             );
-            Consensus::spawn_batch(
+            Consensus::spawn_batch_with_grade_ingress(
                 committee,
                 parameters.gc_depth,
                 /* rx_primary */ rx_new_certificates,
                 /* tx_primary */ tx_feedback,
                 tx_output,
+                rx_grade_one,
+                rx_grade_two,
             );
         }
 
@@ -123,6 +143,14 @@ async fn run(matches: &ArgMatches<'_>) -> Result<()> {
                 .unwrap()
                 .parse::<WorkerId>()
                 .context("The worker id must be a positive integer")?;
+            #[cfg(feature = "benchmark")]
+            {
+                network::observe_transaction_port(
+                    committee.worker(&keypair.name, &id)?.transactions.port(),
+                );
+                log::info!("Benchmark latency instrumentation version 1");
+                log::info!("Benchmark worker batch format narwhal");
+            }
             Worker::spawn(keypair.name, id, committee, parameters, store);
         }
         _ => unreachable!(),

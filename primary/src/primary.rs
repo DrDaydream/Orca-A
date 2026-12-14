@@ -1,19 +1,32 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use crate::certificate_waiter::CertificateWaiter;
 use crate::core::Core;
-use crate::error::DagError;
 use crate::garbage_collector::GarbageCollector;
+use crate::grade_ingress::{ConsensusSender, GradeEnvelope};
 use crate::header_waiter::HeaderWaiter;
-use crate::helper::Helper;
-use crate::messages::{Certificate, ConsensusCommand, ConsensusMessage, GradeOneVote, Header};
+use crate::helper::{Helper, LocalVoteCache, RepairRequest};
+use crate::messages::{
+    Certificate, ConsensusCommand, ConsensusMessage, ConsensusNetworkMessage, GrbcVote,
+    GrbcVoteBatch as VoteBatch, Header,
+};
 use crate::payload_receiver::PayloadReceiver;
-use crate::proposer::Proposer;
+use crate::proposal_processor::{
+    spawn_proposal_processors_with_cache, spawn_repaired_headers_with_cache, CoreHeaderSender,
+    ProposalTracker, QueuedProposal,
+};
+use crate::proposal_store::StoredHeaderCache;
+use crate::proposer::{LeaderWaitHint, Proposer};
 use crate::synchronizer::Synchronizer;
+use crate::verified_vote::{VerifiedGrbcVote, VotePruneFilter};
+use crate::vote_sender::spawn_vote_sender;
+use crypto::SignatureVerifier;
 use async_trait::async_trait;
+use bincode::Options;
 use bytes::Bytes;
 use config::{Committee, KeyPair, Parameters, WorkerId};
 use crypto::{Digest, PublicKey, SignatureService};
 use futures::sink::SinkExt as _;
+#[cfg(test)]
+use futures::stream::StreamExt as _;
 use log::info;
 use network::{MessageHandler, Receiver as NetworkReceiver, Writer};
 use serde::{Deserialize, Serialize};
@@ -22,9 +35,15 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use store::Store;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+#[cfg(test)]
+use tokio::time::Duration;
 
 /// The default channel capacity for each channel of the primary.
 pub const CHANNEL_CAPACITY: usize = 1_000;
+
+#[cfg(test)]
+#[path = "tests/vote_transport_tests.rs"]
+mod vote_transport_tests;
 
 /// The round number.
 pub type Round = u64;
@@ -32,11 +51,17 @@ pub type Round = u64;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum PrimaryMessage {
     Header(Header),
-    GradeOneVote(GradeOneVote),
-    GradeOneVoteBatch(Vec<GradeOneVote>),
-    Certificate(Certificate),
+    GrbcVote(GrbcVote),
+    GrbcVoteBatch(VoteBatch),
+    Consensus(ConsensusNetworkMessage),
     LeaderRequest(Round, PublicKey, /* requestor */ PublicKey),
     CertificatesRequest(Vec<Digest>, /* requestor */ PublicKey),
+    /// Request saved ECHO/READY votes for a locally available header.
+    VotesRequest(Vec<Digest>, /* requestor */ PublicKey),
+    /// Ask peers for their highest quorum-certified tip round for fast catch-up.
+    SyncTipRequest(Round, /* requestor */ PublicKey),
+    /// Reply with highest quorum round, its block digests, and local READY votes.
+    SyncTipResponse(Round, Vec<Digest>, Vec<GrbcVote>),
 }
 
 /// The messages sent by the primary to its workers.
@@ -53,7 +78,7 @@ pub enum PrimaryWorkerMessage {
 /// The messages sent by the workers to their primary.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum WorkerPrimaryMessage {
-    /// The worker indicates it sealed a new batch.
+    /// A locally authored batch is stored and has reached the worker quorum.
     OurBatch(Digest, WorkerId),
     /// The worker indicates it received a batch's digest from another authority.
     OthersBatch(Digest, WorkerId),
@@ -68,43 +93,95 @@ impl Primary {
         parameters: Parameters,
         store: Store,
         tx_consensus: Sender<ConsensusMessage>,
-        mut rx_consensus: Receiver<ConsensusCommand>,
+        rx_consensus: Receiver<ConsensusCommand>,
     ) {
+        Self::spawn_inner(
+            keypair,
+            committee,
+            parameters,
+            store,
+            ConsensusSender::Ordinary(tx_consensus),
+            rx_consensus,
+            None,
+        );
+    }
+
+    pub fn spawn_with_leader_ingress(
+        keypair: KeyPair,
+        committee: Committee,
+        parameters: Parameters,
+        store: Store,
+        tx_consensus: Sender<ConsensusMessage>,
+        rx_consensus: Receiver<ConsensusCommand>,
+        leaders: Sender<Header>,
+    ) {
+        Self::spawn_inner(
+            keypair,
+            committee,
+            parameters,
+            store,
+            ConsensusSender::Ordinary(tx_consensus),
+            rx_consensus,
+            Some(leaders),
+        );
+    }
+
+    pub fn spawn_with_grade_ingress(
+        keypair: KeyPair,
+        committee: Committee,
+        parameters: Parameters,
+        store: Store,
+        tx_consensus: Sender<GradeEnvelope<ConsensusMessage>>,
+        rx_consensus: Receiver<ConsensusCommand>,
+        leaders: Sender<Header>,
+        grade_one: Sender<GradeEnvelope<Certificate>>,
+        grade_two: Sender<GradeEnvelope<Certificate>>,
+    ) {
+        Self::spawn_inner(
+            keypair,
+            committee,
+            parameters,
+            store,
+            ConsensusSender::pipeline(tx_consensus, grade_one, grade_two),
+            rx_consensus,
+            Some(leaders),
+        );
+    }
+
+    fn spawn_inner(
+        keypair: KeyPair,
+        committee: Committee,
+        parameters: Parameters,
+        store: Store,
+        tx_consensus: ConsensusSender,
+        rx_consensus: Receiver<ConsensusCommand>,
+        leaders: Option<Sender<Header>>,
+    ) {
+        crate::adversary::initialize(keypair.name, &committee)
+            .expect("Invalid BENCH_ADVERSARY_CONFIG");
         let (tx_others_digests, rx_others_digests) = channel(CHANNEL_CAPACITY);
         let (tx_our_digests, rx_our_digests) = channel(CHANNEL_CAPACITY);
         let (tx_parents, rx_parents) = channel(CHANNEL_CAPACITY);
         let (tx_headers, rx_headers) = channel(CHANNEL_CAPACITY);
         let (tx_sync_headers, rx_sync_headers) = channel(CHANNEL_CAPACITY);
-        let (tx_sync_certificates, rx_sync_certificates) = channel(CHANNEL_CAPACITY);
         let (tx_headers_loopback, rx_headers_loopback) = channel(CHANNEL_CAPACITY);
-        let (tx_certificates_loopback, rx_certificates_loopback) = channel(CHANNEL_CAPACITY);
         let (tx_primary_messages, rx_primary_messages) = channel(CHANNEL_CAPACITY);
+        let (tx_verified_votes, rx_verified_votes) = channel(CHANNEL_CAPACITY);
+        let vote_prune = Arc::new(VotePruneFilter::default());
+        let vote_verifier = Arc::new(SignatureVerifier::new(
+            committee.authorities.keys().copied(),
+        ));
+        // Keep incoming proposal processing separate from signed control votes.
+        let (tx_remote_proposals, rx_remote_proposals) = channel(CHANNEL_CAPACITY);
+        let (tx_stored_proposals, rx_stored_proposals) = channel(CHANNEL_CAPACITY);
+        let tx_stored_proposals = CoreHeaderSender::new(
+            tx_stored_proposals,
+            leaders.map(|side| (committee.clone(), side)),
+        );
+        let (tx_votes, rx_votes) = channel(CHANNEL_CAPACITY);
         let (tx_cert_requests, rx_cert_requests) = channel(CHANNEL_CAPACITY);
-        let (tx_consensus_commands, rx_consensus_commands) = channel(CHANNEL_CAPACITY);
-        let (tx_cleanup, rx_cleanup) = channel(CHANNEL_CAPACITY);
-
-        tokio::spawn(async move {
-            while let Some(command) = rx_consensus.recv().await {
-                match command {
-                    ConsensusCommand::Cleanup(certificate) => tx_cleanup
-                        .send(certificate)
-                        .await
-                        .expect("Failed to send cleanup"),
-                    ConsensusCommand::CleanupBatch(certificates) => {
-                        for certificate in certificates {
-                            tx_cleanup
-                                .send(certificate)
-                                .await
-                                .expect("Failed to send cleanup batch");
-                        }
-                    }
-                    command => tx_consensus_commands
-                        .send(command)
-                        .await
-                        .expect("Failed to send consensus command"),
-                }
-            }
-        });
+        let rx_consensus_commands = rx_consensus;
+        let (tx_cleanup, rx_cleanup) = tokio::sync::watch::channel(0);
 
         // Write the parameters to the logs.
         parameters.log();
@@ -114,8 +191,9 @@ impl Primary {
         let secret = keypair.secret;
 
         // Atomic variable use to synchronizer all tasks with the latest consensus round. This is only
-        // used for cleanup. The only tasks that write into this variable is `GarbageCollector`.
+        // used for cleanup. Core publishes this watermark after applying each committed batch.
         let consensus_round = Arc::new(AtomicU64::new(0));
+        let in_flight = ProposalTracker::default();
 
         // Spawn the network receiver listening to messages from the other primaries.
         let mut address = committee
@@ -128,13 +206,37 @@ impl Primary {
             /* handler */
             PrimaryReceiverHandler {
                 tx_primary_messages,
-                tx_cert_requests,
+                tx_remote_proposals,
+                in_flight: in_flight.clone(),
+                tx_cert_requests: tx_cert_requests.clone(),
+                vote_ingress: Some(VoteIngressVerifier {
+                    committee: committee.clone(),
+                    verifier: vote_verifier,
+                    prune: vote_prune.clone(),
+                    consensus_round: consensus_round.clone(),
+                    gc_depth: parameters.gc_depth,
+                    tx_verified_votes,
+                }),
             },
         );
         info!(
             "Primary {} listening to primary messages on {}",
             name, address
         );
+
+        // Decouple `OurBatch` from `OthersBatch` on the shared worker->primary TCP
+        // connection so Proposer backpressure can never head-of-line block remote
+        // batch receipts (`OthersBatch`) needed by PayloadReceiver/HeaderWaiter.
+        let (tx_our_digests_ingress, mut rx_our_digests_ingress) =
+            tokio::sync::mpsc::unbounded_channel::<(Digest, WorkerId)>();
+        let tx_our_digests_proposer = tx_our_digests;
+        tokio::spawn(async move {
+            while let Some(item) = rx_our_digests_ingress.recv().await {
+                if tx_our_digests_proposer.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
 
         // Spawn the network receiver listening to messages from our workers.
         let mut address = committee
@@ -146,7 +248,7 @@ impl Primary {
             address,
             /* handler */
             WorkerReceiverHandler {
-                tx_our_digests,
+                tx_our_digests: tx_our_digests_ingress,
                 tx_others_digests,
             },
         );
@@ -155,19 +257,46 @@ impl Primary {
             name, address
         );
 
-        // The `Synchronizer` provides auxiliary methods helping to `Core` to sync.
         let synchronizer = Synchronizer::new(
             name,
-            &committee,
             store.clone(),
-            /* tx_header_waiter */ tx_sync_headers,
-            /* tx_certificate_waiter */ tx_sync_certificates,
+            tx_sync_headers,
         );
 
         // The `SignatureService` is used to require signatures on specific digests.
         let signature_service = SignatureService::new(secret);
 
-        // The `Core` receives and handles headers, votes, and certificates from the other primaries.
+        spawn_vote_sender(
+            name,
+            committee.clone(),
+            consensus_round.clone(),
+            parameters.gc_depth,
+            rx_votes,
+        );
+        let stored_headers = StoredHeaderCache::default();
+        spawn_repaired_headers_with_cache(
+            store.clone(),
+            rx_headers_loopback,
+            tx_stored_proposals.clone(),
+            stored_headers.clone(),
+        );
+        spawn_proposal_processors_with_cache(
+            name,
+            committee.clone(),
+            store.clone(),
+            consensus_round.clone(),
+            parameters.gc_depth,
+            rx_remote_proposals,
+            synchronizer.clone(),
+            rx_headers,
+            tx_stored_proposals,
+            in_flight.clone(),
+            stored_headers,
+        );
+
+        // Core handles compact validated headers and GRBC votes.
+        let leader_wait = LeaderWaitHint::default();
+        let shared_local_votes = LocalVoteCache::default();
         Core::spawn(
             name,
             committee.clone(),
@@ -177,23 +306,27 @@ impl Primary {
             consensus_round.clone(),
             parameters.gc_depth,
             /* rx_primaries */ rx_primary_messages,
-            /* rx_header_waiter */ rx_headers_loopback,
-            /* rx_certificate_waiter */ rx_certificates_loopback,
-            /* rx_proposer */ rx_headers,
-            /* rx_consensus */ rx_consensus_commands,
+            /* rx_verified_votes */ Some(rx_verified_votes),
+            /* vote_prune */ Some(vote_prune),
+            rx_stored_proposals,
+            in_flight,
+            tx_votes.clone(),
+            tx_cert_requests,
             tx_consensus,
             /* tx_proposer */ tx_parents,
+            leader_wait.clone(),
+            shared_local_votes.clone(),
+            rx_consensus_commands,
+            tx_cleanup,
         );
 
         // Keeps track of the latest consensus round and allows other tasks to clean up their their internal state
-        GarbageCollector::spawn(&name, &committee, consensus_round.clone(), rx_cleanup);
+        GarbageCollector::spawn(&name, &committee, rx_cleanup);
 
-        // Receives batch digests from other workers. They are only used to validate headers.
-        PayloadReceiver::spawn(store.clone(), /* rx_workers */ rx_others_digests);
+        // Only other authors' digests feed the worker availability store.
+        PayloadReceiver::spawn(store.clone(), rx_others_digests);
 
-        // Whenever the `Synchronizer` does not manage to validate a header due to missing parent certificates of
-        // batch digests, it commands the `HeaderWaiter` to synchronizer with other nodes, wait for their reply, and
-        // re-schedule execution of the header once we have all missing data.
+        // Resume a header when all its local worker receipts arrive.
         HeaderWaiter::spawn(
             name,
             committee.clone(),
@@ -206,17 +339,9 @@ impl Primary {
             /* tx_core */ tx_headers_loopback,
         );
 
-        // The `CertificateWaiter` waits to receive all the ancestors of a certificate before looping it back to the
-        // `Core` for further processing.
-        CertificateWaiter::spawn(
-            store.clone(),
-            /* rx_synchronizer */ rx_sync_certificates,
-            /* tx_core */ tx_certificates_loopback,
-        );
-
         // When the `Core` collects enough parent certificates, the `Proposer` generates a new header with new batch
         // digests from our workers and it back to the `Core`.
-        Proposer::spawn(
+        Proposer::spawn_with_leader_wait(
             name,
             &committee,
             signature_service,
@@ -225,10 +350,17 @@ impl Primary {
             /* rx_core */ rx_parents,
             /* rx_workers */ rx_our_digests,
             /* tx_core */ tx_headers,
+            leader_wait,
         );
 
         // The `Helper` is dedicated to reply to certificates requests from other primaries.
-        Helper::spawn(committee.clone(), store, rx_cert_requests);
+        Helper::spawn_with_local_votes(
+            committee.clone(),
+            store,
+            rx_cert_requests,
+            tx_votes,
+            shared_local_votes,
+        );
 
         // NOTE: This log entry is used to compute performance.
         info!(
@@ -243,11 +375,24 @@ impl Primary {
     }
 }
 
+#[derive(Clone)]
+struct VoteIngressVerifier {
+    committee: Committee,
+    verifier: Arc<SignatureVerifier>,
+    prune: Arc<VotePruneFilter>,
+    consensus_round: Arc<AtomicU64>,
+    gc_depth: Round,
+    tx_verified_votes: Sender<Vec<VerifiedGrbcVote>>,
+}
+
 /// Defines how the network receiver handles incoming primary messages.
 #[derive(Clone)]
 struct PrimaryReceiverHandler {
     tx_primary_messages: Sender<PrimaryMessage>,
-    tx_cert_requests: Sender<(Vec<Digest>, PublicKey)>,
+    tx_remote_proposals: Sender<QueuedProposal>,
+    in_flight: ProposalTracker,
+    tx_cert_requests: Sender<RepairRequest>,
+    vote_ingress: Option<VoteIngressVerifier>,
 }
 
 #[async_trait]
@@ -256,13 +401,39 @@ impl MessageHandler for PrimaryReceiverHandler {
         // Reply with an ACK.
         let _ = writer.send(Bytes::from("Ack")).await;
 
-        // Deserialize and parse the message.
-        match bincode::deserialize(&serialized).map_err(DagError::SerializationError)? {
+        // Large frames decode away from runtime threads. Independent TCP
+        // connections and queues let votes bypass a full bulk proposal queue.
+        let message: PrimaryMessage = if serialized.len() > 64 * 1024 {
+            tokio::task::spawn_blocking(move || decode_frame::<PrimaryMessage>(&serialized))
+                .await??
+        } else {
+            decode_frame(&serialized)?
+        };
+        match message {
+            PrimaryMessage::Header(header) => {
+                // Register before waiting for space in the bounded bulk queue.
+                let guard = self.in_flight.track(&header);
+                self.tx_remote_proposals
+                    .send((header, guard))
+                    .await
+                    .expect("Failed to enqueue remote proposal");
+            }
             PrimaryMessage::CertificatesRequest(missing, requestor) => self
                 .tx_cert_requests
-                .send((missing, requestor))
+                .send(RepairRequest::Proposals(missing, requestor))
                 .await
                 .expect("Failed to send primary message"),
+            PrimaryMessage::VotesRequest(missing, requestor) => self
+                .tx_cert_requests
+                .send(RepairRequest::Votes(missing, requestor))
+                .await
+                .expect("Failed to send vote repair request"),
+            PrimaryMessage::GrbcVote(vote) if self.vote_ingress.is_some() => {
+                self.dispatch_votes(vec![vote]).await;
+            }
+            PrimaryMessage::GrbcVoteBatch(batch) if self.vote_ingress.is_some() => {
+                self.dispatch_votes(batch.into_votes()).await;
+            }
             request => self
                 .tx_primary_messages
                 .send(request)
@@ -273,10 +444,65 @@ impl MessageHandler for PrimaryReceiverHandler {
     }
 }
 
+impl PrimaryReceiverHandler {
+    async fn dispatch_votes(&self, votes: Vec<GrbcVote>) {
+        let ingress = self
+            .vote_ingress
+            .as_ref()
+            .expect("Checked vote_ingress presence");
+        let oldest = ingress
+            .consensus_round
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(ingress.gc_depth);
+        let mut active = Vec::with_capacity(votes.len());
+        for vote in votes {
+            if vote.round < oldest {
+                self.tx_primary_messages
+                    .send(PrimaryMessage::GrbcVote(vote))
+                    .await
+                    .expect("Failed to forward historical GRBC vote");
+                continue;
+            }
+            if ingress.prune.is_redundant(&vote) {
+                continue;
+            }
+            active.push(vote);
+        }
+        if active.is_empty() {
+            return;
+        }
+        let mut verified = Vec::with_capacity(active.len());
+        for result in VerifiedGrbcVote::verify_batch(active, &ingress.committee, &ingress.verifier)
+        {
+            match result {
+                Ok(vote) => verified.push(vote),
+                Err(error) => log::warn!("Ignoring primary message: {}", error),
+            }
+        }
+        if !verified.is_empty() {
+            ingress
+                .tx_verified_votes
+                .send(verified)
+                .await
+                .expect("Failed to send verified GRBC votes");
+        }
+    }
+}
+
+// Both digest-only interfaces must consume the complete frame. A legacy
+// inline-batch message must not be accepted as a prefix-compatible header.
+pub(crate) fn decode_frame<T: serde::de::DeserializeOwned>(frame: &[u8]) -> bincode::Result<T> {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(frame.len() as u64)
+        .reject_trailing_bytes()
+        .deserialize(frame)
+}
+
 /// Defines how the network receiver handles incoming workers messages.
 #[derive(Clone)]
 struct WorkerReceiverHandler {
-    tx_our_digests: Sender<(Digest, WorkerId)>,
+    tx_our_digests: tokio::sync::mpsc::UnboundedSender<(Digest, WorkerId)>,
     tx_others_digests: Sender<(Digest, WorkerId)>,
 }
 
@@ -284,15 +510,17 @@ struct WorkerReceiverHandler {
 impl MessageHandler for WorkerReceiverHandler {
     async fn dispatch(
         &self,
-        _writer: &mut Writer,
+        writer: &mut Writer,
         serialized: Bytes,
     ) -> Result<(), Box<dyn Error>> {
+        // Acknowledge so worker's ReliableSender can complete delivery.
+        let _ = writer.send(Bytes::from("Ack")).await;
+
         // Deserialize and parse the message.
-        match bincode::deserialize(&serialized).map_err(DagError::SerializationError)? {
+        match decode_frame(&serialized)? {
             WorkerPrimaryMessage::OurBatch(digest, worker_id) => self
                 .tx_our_digests
                 .send((digest, worker_id))
-                .await
                 .expect("Failed to send workers' digests"),
             WorkerPrimaryMessage::OthersBatch(digest, worker_id) => self
                 .tx_others_digests
@@ -301,5 +529,67 @@ impl MessageHandler for WorkerReceiverHandler {
                 .expect("Failed to send workers' digests"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod worker_ingress_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+    #[tokio::test]
+    async fn our_batch_backpressure_never_blocks_others_batch_on_shared_socket() {
+        let (tx_our_bounded, _rx_our_unconsumed) = channel::<(Digest, WorkerId)>(1);
+        let (tx_our_ingress, mut rx_our_ingress) =
+            tokio::sync::mpsc::unbounded_channel::<(Digest, WorkerId)>();
+        let forwarder = tokio::spawn(async move {
+            while let Some(item) = rx_our_ingress.recv().await {
+                if tx_our_bounded.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (tx_others, mut rx_others) = channel::<(Digest, WorkerId)>(4);
+
+        let handler = WorkerReceiverHandler {
+            tx_our_digests: tx_our_ingress,
+            tx_others_digests: tx_others,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let (server_res, client_res) = tokio::join!(listener.accept(), client_fut);
+        let (server_sock, _) = server_res.unwrap();
+        let _client_sock = client_res.unwrap();
+        let (mut writer, _) = Framed::new(server_sock, LengthDelimitedCodec::new()).split();
+
+        // Flood OurBatch frames well beyond the bounded Proposer channel capacity (1).
+        for i in 0u8..8 {
+            let msg = WorkerPrimaryMessage::OurBatch(Digest([i; 32]), 0);
+            let bytes = Bytes::from(bincode::serialize(&msg).unwrap());
+            timeout(Duration::from_secs(1), handler.dispatch(&mut writer, bytes))
+                .await
+                .expect("OurBatch must not block WorkerReceiverHandler")
+                .unwrap();
+        }
+
+        // An OthersBatch arriving immediately after must still reach PayloadReceiver.
+        let remote_digest = Digest([99; 32]);
+        let msg = WorkerPrimaryMessage::OthersBatch(remote_digest.clone(), 0);
+        let bytes = Bytes::from(bincode::serialize(&msg).unwrap());
+        timeout(Duration::from_secs(1), handler.dispatch(&mut writer, bytes))
+            .await
+            .expect("OthersBatch was head-of-line blocked by OurBatch")
+            .unwrap();
+
+        let received = timeout(Duration::from_secs(1), rx_others.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, (remote_digest, 0));
+        forwarder.abort();
     }
 }

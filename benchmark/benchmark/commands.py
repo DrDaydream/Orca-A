@@ -1,8 +1,10 @@
 # Copyright(C) Facebook, Inc. and its affiliates.
 from os import environ
 from os.path import join
+from shlex import quote
 
 from benchmark.utils import PathMaker
+from benchmark.adversary import adversary_environment
 
 
 class CommandMaker:
@@ -21,7 +23,7 @@ class CommandMaker:
     def compile():
         # remote.py invokes cargo from <repo>/node, while the benchmark
         # aliases expect binaries under <repo>/target/release.
-        return 'cargo build --target-dir ../target --quiet --release --features benchmark'
+        return 'cargo build --locked --target-dir ../target --quiet --release --features benchmark'
 
     @staticmethod
     def generate_key(filename):
@@ -29,12 +31,17 @@ class CommandMaker:
         return f'./node generate_keys --filename {filename}'
 
     @staticmethod
-    def run_primary(keys, committee, store, parameters, debug=False, faults=0):
+    def run_primary(keys, committee, store, parameters, debug=False, faults=0,
+                    adversary_config=None):
         assert isinstance(keys, str)
         assert isinstance(committee, str)
         assert isinstance(parameters, str)
         assert isinstance(debug, bool)
         v = '-vvv' if debug else '-vv'
+        if adversary_config is not None:
+            return (f'{adversary_environment(adversary_config)}ORCA_FAULTS=0 '
+                    f'./node {v} run --keys {keys} --committee {committee} '
+                    f'--store {store} --parameters {parameters} primary')
         rule3_behavior = environ.get('ORCA_RULE3_BEHAVIOR', 'mixed').lower()
         if rule3_behavior not in {'mixed', 'silent', 'participate'}:
             raise ValueError('ORCA_RULE3_BEHAVIOR must be mixed, silent, or participate')
@@ -58,7 +65,8 @@ class CommandMaker:
                 f'--store {store} --parameters {parameters} worker --id {id}')
 
     @staticmethod
-    def run_client(address, size, rate, nodes, silence_schedule='', silence_slot_ms=0):
+    def run_client(address, size, rate, nodes, silence_schedule='', silence_slot_ms=0,
+                   start_plan=None):
         assert isinstance(address, str)
         assert isinstance(size, int) and size > 0
         assert isinstance(rate, int) and rate >= 0
@@ -73,8 +81,9 @@ class CommandMaker:
             f'--silence-slot-ms {silence_slot_ms}'
             if silence_schedule else ''
         )
+        clock = f'--start-plan {quote(start_plan)}' if start_plan else ''
         return (f'./benchmark_client {address} --size {size} --rate {rate} '
-                f'{silence} {nodes}')
+                f'{silence} {clock} {nodes}')
 
     @staticmethod
     def kill():

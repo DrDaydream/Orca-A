@@ -165,7 +165,7 @@ class InstanceManager:
                     BlockDeviceMappings=[{
                         'DeviceName': '/dev/sda1',
                         'Ebs': {
-                            'VolumeType': 'gp2',
+                            'VolumeType': 'gp3',
                             'VolumeSize': 200,
                             'DeleteOnTermination': True
                         }

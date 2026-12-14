@@ -1,5 +1,6 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
 use crate::error::NetworkError;
+use crate::scheduler::{Outbound, Scheduler};
 use bytes::Bytes;
 use futures::sink::SinkExt as _;
 use futures::stream::StreamExt as _;
@@ -11,6 +12,8 @@ use std::cmp::min;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::oneshot;
@@ -29,10 +32,13 @@ pub type CancelHandler = oneshot::Receiver<Bytes>;
 /// This sender is 'reliable' in the sense that it keeps trying to re-transmit messages for which it didn't
 /// receive an ACK back (until they succeed or are canceled).
 pub struct ReliableSender {
+    scheduler: Option<Scheduler>,
     /// A map holding the channels to our connections.
     connections: HashMap<SocketAddr, Sender<InnerMessage>>,
     /// Small RNG just used to shuffle nodes and randomize connections (not crypto related).
     rng: SmallRng,
+    /// Optional observation of complete frames successfully written to peers.
+    sent_bytes: Option<Arc<AtomicU64>>,
 }
 
 impl std::default::Default for ReliableSender {
@@ -42,33 +48,123 @@ impl std::default::Default for ReliableSender {
 }
 
 impl ReliableSender {
+    pub fn with_schedule(
+        policy: std::sync::Arc<dyn crate::DeliveryPolicy>,
+        budget: crate::DelayBudget,
+    ) -> Self {
+        let mut sender = Self::new();
+        sender.scheduler = Some(Scheduler::new(policy, budget));
+        sender
+    }
+
     pub fn new() -> Self {
         Self {
+            scheduler: None,
             connections: HashMap::new(),
             rng: SmallRng::from_entropy(),
+            sent_bytes: None,
         }
     }
 
+    /// Count each successful transport send, including retries, in bytes. This
+    /// includes the default codec's four-byte length prefix and the full payload,
+    /// but excludes ACKs, TCP/IP overhead, and partial writes from failed sends.
+    pub fn with_sent_byte_counter(sent_bytes: Arc<AtomicU64>) -> Self {
+        Self {
+            sent_bytes: Some(sent_bytes),
+            ..Self::new()
+        }
+    }
+
+    pub fn with_schedule_and_counter(
+        policy: Arc<dyn crate::DeliveryPolicy>,
+        budget: crate::DelayBudget,
+        sent_bytes: Arc<AtomicU64>,
+    ) -> Self {
+        let mut sender = Self::with_sent_byte_counter(sent_bytes.clone());
+        sender.scheduler = Some(Scheduler::start(
+            policy,
+            budget,
+            Self::with_sent_byte_counter(sent_bytes),
+        ));
+        sender
+    }
+
     /// Helper function to spawn a new connection.
-    fn spawn_connection(address: SocketAddr) -> Sender<InnerMessage> {
+    fn spawn_connection(
+        address: SocketAddr,
+        sent_bytes: Option<Arc<AtomicU64>>,
+    ) -> Sender<InnerMessage> {
         let (tx, rx) = channel(1_000);
-        Connection::spawn(address, rx);
+        Connection::spawn(address, rx, sent_bytes);
         tx
     }
 
     /// Reliably send a message to a specific address.
     pub async fn send(&mut self, address: SocketAddr, data: Bytes) -> CancelHandler {
         let (sender, receiver) = oneshot::channel();
+        let outbound = Outbound {
+            address,
+            data,
+            acknowledgement: Some(sender),
+        };
+        let outbound = match &self.scheduler {
+            Some(scheduler) => scheduler.submit(outbound),
+            None => Some(outbound),
+        };
+        if let Some(outbound) = outbound {
+            self.send_inner(
+                outbound.address,
+                outbound.data,
+                outbound.acknowledgement.unwrap(),
+            )
+            .await;
+        }
+        receiver
+    }
+
+    pub(crate) async fn send_inner(
+        &mut self,
+        address: SocketAddr,
+        data: Bytes,
+        sender: oneshot::Sender<Bytes>,
+    ) {
+        let sent_bytes = self.sent_bytes.clone();
         self.connections
             .entry(address)
-            .or_insert_with(|| Self::spawn_connection(address))
+            .or_insert_with(|| Self::spawn_connection(address, sent_bytes))
             .send(InnerMessage {
                 data,
                 cancel_handler: sender,
             })
             .await
             .expect("Failed to send internal message");
-        receiver
+    }
+
+    /// Enqueue a frame whose delivery policy already released it, and wait
+    /// for its acknowledgement. Dropping the future cancels the transfer.
+    pub fn send_released(
+        &mut self,
+        address: SocketAddr,
+        data: Bytes,
+    ) -> impl std::future::Future<Output = Result<Bytes, oneshot::error::RecvError>> + Send + 'static
+    {
+        let sent_bytes = self.sent_bytes.clone();
+        let tx = self
+            .connections
+            .entry(address)
+            .or_insert_with(|| Self::spawn_connection(address, sent_bytes))
+            .clone();
+        let (sender, receiver) = oneshot::channel();
+        async move {
+            let _ = tx
+                .send(InnerMessage {
+                    data,
+                    cancel_handler: sender,
+                })
+                .await;
+            receiver.await
+        }
     }
 
     /// Broadcast the message to all specified addresses in a reliable manner. It returns a vector of
@@ -120,16 +216,23 @@ struct Connection {
     retry_delay: u64,
     /// Buffer keeping all messages that need to be re-transmitted.
     buffer: VecDeque<(Bytes, oneshot::Sender<Bytes>)>,
+    /// Shared with the sender, used only for observing successful frame writes.
+    sent_bytes: Option<Arc<AtomicU64>>,
 }
 
 impl Connection {
-    fn spawn(address: SocketAddr, receiver: Receiver<InnerMessage>) {
+    fn spawn(
+        address: SocketAddr,
+        receiver: Receiver<InnerMessage>,
+        sent_bytes: Option<Arc<AtomicU64>>,
+    ) {
         tokio::spawn(async move {
             Self {
                 address,
                 receiver,
                 retry_delay: 200,
                 buffer: VecDeque::new(),
+                sent_bytes,
             }
             .run()
             .await;
@@ -199,6 +302,12 @@ impl Connection {
                 // Try to send the message.
                 match writer.send(data.clone()).await {
                     Ok(()) => {
+                        if let Some(sent_bytes) = &self.sent_bytes {
+                            // SinkExt::send flushes the complete default
+                            // LengthDelimitedCodec frame to this peer. A later
+                            // successful retry is another transmission.
+                            sent_bytes.fetch_add(data.len() as u64 + 4, Ordering::Relaxed);
+                        }
                         // The message has been sent, we remove it from the buffer and add it to
                         // `pending_replies` while we wait for an ACK.
                         pending_replies.push_back((data, handler));

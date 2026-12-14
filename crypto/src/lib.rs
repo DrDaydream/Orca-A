@@ -6,6 +6,7 @@ use rand::rngs::OsRng;
 use rand::{CryptoRng, RngCore};
 use serde::{de, ser, Deserialize, Serialize};
 use std::array::TryFromSliceError;
+use std::collections::HashMap;
 use std::convert::{TryFrom, TryInto};
 use std::fmt;
 use tokio::sync::mpsc::{channel, Sender};
@@ -175,7 +176,7 @@ where
 }
 
 /// Represents an ed25519 signature.
-#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+#[derive(Serialize, Deserialize, Clone, Default, Debug, Eq, PartialEq)]
 pub struct Signature {
     part1: [u8; 32],
     part2: [u8; 32],
@@ -184,6 +185,10 @@ pub struct Signature {
 impl Signature {
     pub fn new(digest: &Digest, secret: &SecretKey) -> Self {
         let keypair = dalek::Keypair::from_bytes(&secret.0).expect("Unable to load secret key");
+        Self::new_with_keypair(digest, &keypair)
+    }
+
+    fn new_with_keypair(digest: &Digest, keypair: &dalek::Keypair) -> Self {
         let sig = keypair.sign(&digest.0).to_bytes();
         let part1 = sig[..32].try_into().expect("Unexpected signature length");
         let part2 = sig[32..64].try_into().expect("Unexpected signature length");
@@ -198,8 +203,12 @@ impl Signature {
     }
 
     pub fn verify(&self, digest: &Digest, public_key: &PublicKey) -> Result<(), CryptoError> {
-        let signature = ed25519::signature::Signature::from_bytes(&self.flatten())?;
         let key = dalek::PublicKey::from_bytes(&public_key.0)?;
+        self.verify_with_key(digest, &key)
+    }
+
+    fn verify_with_key(&self, digest: &Digest, key: &dalek::PublicKey) -> Result<(), CryptoError> {
+        let signature = ed25519::signature::Signature::from_bytes(&self.flatten())?;
         key.verify_strict(&digest.0, &signature)
     }
 
@@ -219,6 +228,57 @@ impl Signature {
     }
 }
 
+/// Immutable, fixed-size key set. Reuse decoded points, never verification results.
+pub struct SignatureVerifier(HashMap<PublicKey, dalek::PublicKey>);
+
+impl SignatureVerifier {
+    pub fn new(keys: impl IntoIterator<Item = PublicKey>) -> Self {
+        // An undecodable configured key must fail verification without stopping
+        // valid committee members. Missing entries always fail the lookup below.
+        Self(
+            keys.into_iter()
+                .filter_map(|key| {
+                    dalek::PublicKey::from_bytes(&key.0)
+                        .ok()
+                        .map(|parsed| (key, parsed))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn verify(
+        &self,
+        signature: &Signature,
+        digest: &Digest,
+        author: &PublicKey,
+    ) -> Result<(), CryptoError> {
+        let key = self.0.get(author).ok_or_else(CryptoError::new)?;
+        signature.verify_with_key(digest, key)
+    }
+
+    pub fn verify_batch_digests(
+        &self,
+        items: &[(&Signature, Digest, PublicKey)],
+    ) -> Result<(), CryptoError> {
+        match items {
+            [] => Ok(()),
+            [(sig, digest, author)] => self.verify(sig, digest, author),
+            _ => {
+                let mut signatures = Vec::with_capacity(items.len());
+                let mut keys = Vec::with_capacity(items.len());
+                for (sig, _, author) in items {
+                    let key = self.0.get(author).ok_or_else(CryptoError::new)?;
+                    let signature = ed25519::signature::Signature::from_bytes(&sig.flatten())?;
+                    signatures.push(signature);
+                    keys.push(*key);
+                }
+                let messages: Vec<&[u8]> = items.iter().map(|(_, d, _)| &d.0[..]).collect();
+                dalek::verify_batch(&messages[..], &signatures[..], &keys[..])
+            }
+        }
+    }
+}
+
 /// This service holds the node's private key. It takes digests as input and returns a signature
 /// over the digest (through a oneshot channel).
 #[derive(Clone)]
@@ -230,8 +290,10 @@ impl SignatureService {
     pub fn new(secret: SecretKey) -> Self {
         let (tx, mut rx): (Sender<(_, oneshot::Sender<_>)>, _) = channel(100);
         tokio::spawn(async move {
+            let keypair =
+                dalek::Keypair::from_bytes(&secret.0).expect("Unable to load secret key");
             while let Some((digest, sender)) = rx.recv().await {
-                let signature = Signature::new(&digest, &secret);
+                let signature = Signature::new_with_keypair(&digest, &keypair);
                 let _ = sender.send(signature);
             }
         });

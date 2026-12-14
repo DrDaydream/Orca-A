@@ -1,5 +1,5 @@
 // Copyright(C) Facebook, Inc. and its affiliates.
-use crate::messages::{Certificate, GradeOneVote, Header};
+use crate::messages::{Certificate, GrbcPhase, GrbcVote, Header, Proposal};
 use bytes::Bytes;
 use config::{Authority, Committee, PrimaryAddresses, WorkerAddresses};
 use crypto::Hash as _;
@@ -13,13 +13,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-impl PartialEq for Header {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
-impl PartialEq for GradeOneVote {
+impl PartialEq for GrbcVote {
     fn eq(&self, other: &Self) -> bool {
         self.digest() == other.digest()
     }
@@ -39,15 +33,15 @@ pub fn committee() -> Committee {
             .enumerate()
             .map(|(i, (id, _))| {
                 let primary = PrimaryAddresses {
-                    primary_to_primary: format!("127.0.0.1:{}", 100 + i).parse().unwrap(),
-                    worker_to_primary: format!("127.0.0.1:{}", 200 + i).parse().unwrap(),
+                    primary_to_primary: format!("127.0.0.1:{}", 1_100 + i).parse().unwrap(),
+                    worker_to_primary: format!("127.0.0.1:{}", 1_200 + i).parse().unwrap(),
                 };
                 let workers = vec![(
                     0,
                     WorkerAddresses {
-                        primary_to_worker: format!("127.0.0.1:{}", 300 + i).parse().unwrap(),
-                        transactions: format!("127.0.0.1:{}", 400 + i).parse().unwrap(),
-                        worker_to_worker: format!("127.0.0.1:{}", 500 + i).parse().unwrap(),
+                        primary_to_worker: format!("127.0.0.1:{}", 1_300 + i).parse().unwrap(),
+                        transactions: format!("127.0.0.1:{}", 1_400 + i).parse().unwrap(),
+                        worker_to_worker: format!("127.0.0.1:{}", 1_500 + i).parse().unwrap(),
                     },
                 )]
                 .iter()
@@ -135,18 +129,19 @@ pub fn headers() -> Vec<Header> {
 }
 
 // Fixture
-pub fn votes(header: &Header) -> Vec<GradeOneVote> {
+pub fn votes(header: &Header, phase: GrbcPhase) -> Vec<GrbcVote> {
     keys()
         .into_iter()
         .map(|(author, secret)| {
-            let vote = GradeOneVote {
+            let vote = GrbcVote {
                 id: header.id.clone(),
                 round: header.round,
                 origin: header.author,
+                phase,
                 author,
                 signature: Signature::default(),
             };
-            GradeOneVote {
+            GrbcVote {
                 signature: Signature::new(&vote.digest(), &secret),
                 ..vote
             }
@@ -158,7 +153,7 @@ pub fn votes(header: &Header) -> Vec<GradeOneVote> {
 pub fn certificate(header: &Header) -> Certificate {
     Certificate {
         header: header.clone(),
-        votes: votes(&header)
+        votes: votes(&header, GrbcPhase::Ready)
             .into_iter()
             .map(|x| (x.author, x.signature))
             .collect(),
@@ -180,4 +175,8 @@ pub fn listener(address: SocketAddr) -> JoinHandle<Bytes> {
             _ => panic!("Failed to receive network message"),
         }
     })
+}
+
+pub fn proposal() -> Proposal {
+    Proposal { header: header() }
 }

@@ -3,12 +3,18 @@ use config::{Committee, Stake};
 use crypto::Hash as _;
 use crypto::{Digest, PublicKey};
 use log::{debug, info, log_enabled, trace, warn};
-use primary::{Certificate, ConsensusCommand, ConsensusMessage, Round};
+use primary::{
+    elect_coin_leader, Certificate, CoinShare, ConsensusCommand, ConsensusMessage, GradeEnvelope,
+    Header, Round, ORCA_COIN_DOMAIN,
+};
 use std::cmp::max;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio::time::{self, Duration, Instant};
+
+mod grade_pipeline;
+use grade_pipeline::GradeInputs;
 
 const LEADER_RETRY_DELAY: Duration = Duration::from_millis(300);
 
@@ -50,13 +56,15 @@ struct FallbackDecision {
 
 /// The state that needs to be persisted for crash-recovery.
 struct State {
+    /// Largest consecutive leader prefix already released (including skips).
+    finalized_round: Round,
     /// The last committed round.
     last_committed_round: Round,
-    // Keeps the last committed round for each authority. This map is used to clean up the dag and
-    // ensure we don't commit twice the same certificate.
+    // Per-author highest output round, used for GC and progress reporting.
+    // Only ordered_digests proves whether an exact vertex was already output.
     last_committed: HashMap<PublicKey, Round>,
-    /// Keeps the latest committed certificate (and its parents) for every authority. Anything older
-    /// must be regularly cleaned up through the function `update`.
+    /// Accepted history not yet output, plus recent committed certificates.
+    /// Only exact output makes a vertex eligible for pruning in `update`.
     dag: Dag,
     /// Direct lookup used by causal traversal. This keeps `order_dag` linear
     /// in the number of visited vertices and edges.
@@ -67,27 +75,33 @@ struct State {
     grade_two: HashSet<Digest>,
     /// Digest index of blocks already present in the formal Dag.
     dag_digests: HashSet<Digest>,
+    /// Exact output history (including genesis). Header GC must not turn an
+    /// already ordered dependency back into missing data. Digests suffice:
+    /// subsequent causal walks stop here without retaining old headers.
+    ordered_digests: HashSet<Digest>,
     /// Every signature-verified certificate seen at any GRBC stage.
     observed: HashMap<Digest, Certificate>,
     /// O(1) lookup for an observed block selected by round and author.
     observed_by_round: HashMap<Round, HashMap<PublicKey, Digest>>,
-    /// Incrementally maintained strong-path transitive closure and reverse
-    /// dependency index. New ancestors propagate only to affected children.
-    strong_ancestors: HashMap<Digest, HashSet<Digest>>,
+    /// Bounded 2-hop strong ancestors (grandparents) and reverse parent->child
+    /// index for O(1) Rule-2 support tracking without unbounded transitive closure.
+    two_hop_ancestors: HashMap<Digest, HashSet<Digest>>,
     strong_children: HashMap<Digest, HashSet<Digest>>,
     /// Per-target support sets updated when a new edge/ancestor becomes known.
     observed_strong_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
     dag_strong_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
     observed_direct_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
     dag_direct_support: HashMap<(Round, Digest), HashSet<PublicKey>>,
-    /// Number of strong/weak dependencies not yet admitted to Dag.
-    missing_dependencies: HashMap<Digest, usize>,
-    /// Reverse waiters wake only VDag blocks affected by a new Dag insertion.
-    dependency_waiters: HashMap<Digest, HashSet<Digest>>,
-    /// Grade-2 blocks whose dependency count reached zero.
+    /// Grade-2 blocks awaiting local Dag insertion, regardless of dependencies.
     promotion_queue: VecDeque<Digest>,
     /// The authority designated as leader for every round.
     leaders: HashMap<Round, PublicKey>,
+    /// Whether leaders are elected via the 1-round piggybacked 2f+1 threshold coin.
+    use_coin_leader: bool,
+    /// Valid coin shares piggybacked on round `r+1` headers, indexed by `target_round = r`.
+    coin_shares: HashMap<Round, HashMap<PublicKey, CoinShare>>,
+    /// Leaders revealed once >= 2f+1 distinct valid coin shares for `target_round` arrived.
+    revealed_coin_leaders: HashMap<Round, PublicKey>,
     /// Cached per-round result of the dynamic adversary selection.
     adversarial_leaders: HashMap<Round, bool>,
     deferred_rule_one: HashMap<Round, bool>,
@@ -160,7 +174,8 @@ impl State {
             .flat_map(|authorities| authorities.values())
             .map(|(digest, certificate)| (digest.clone(), certificate.clone()))
             .collect();
-        let dag_digests = dag_by_digest.keys().cloned().collect();
+        let dag_digests: HashSet<_> = dag_by_digest.keys().cloned().collect();
+        let ordered_digests = dag_digests.clone();
         let observed = genesis_dag
             .values()
             .flat_map(|authorities| authorities.values())
@@ -180,6 +195,7 @@ impl State {
             .collect();
 
         Self {
+            finalized_round: 0,
             last_committed_round: 0,
             last_committed: genesis_dag
                 .get(&0)
@@ -194,18 +210,20 @@ impl State {
             vdag: HashMap::new(),
             grade_two: HashSet::new(),
             dag_digests,
+            ordered_digests,
             observed,
             observed_by_round,
-            strong_ancestors: HashMap::new(),
+            two_hop_ancestors: HashMap::new(),
             strong_children: HashMap::new(),
             observed_strong_support: HashMap::new(),
             dag_strong_support: HashMap::new(),
             observed_direct_support: HashMap::new(),
             dag_direct_support: HashMap::new(),
-            missing_dependencies: HashMap::new(),
-            dependency_waiters: HashMap::new(),
             promotion_queue: VecDeque::new(),
             leaders: HashMap::new(),
+            use_coin_leader: cfg!(not(test)),
+            coin_shares: HashMap::new(),
+            revealed_coin_leaders: HashMap::new(),
             adversarial_leaders: HashMap::new(),
             deferred_rule_one: HashMap::new(),
             committed_leaders: [0].iter().cloned().collect(),
@@ -233,6 +251,39 @@ impl State {
             highest_advanced_round: 1,
             commit_tx: None,
         }
+    }
+
+    fn record_coin_share(&mut self, header: &Header, committee: &Committee) -> Option<Round> {
+        if !self.use_coin_leader || header.round < 2 {
+            return None;
+        }
+        let target = header.round - 1;
+        if self.revealed_coin_leaders.contains_key(&target) {
+            return None;
+        }
+        let share = header.coin_share.as_ref()?;
+        if !share.verify_for_header(ORCA_COIN_DOMAIN, target, &header.author) {
+            return None;
+        }
+        let entries = self.coin_shares.entry(target).or_default();
+        if entries.insert(header.author, share.clone()).is_some() {
+            return None;
+        }
+        let stake: Stake = entries.keys().map(|author| committee.stake(author)).sum();
+        if stake >= committee.quorum_threshold() {
+            let leader = elect_coin_leader(ORCA_COIN_DOMAIN, target, committee);
+            self.revealed_coin_leaders.insert(target, leader);
+            self.leaders.insert(target, leader);
+            sampled_debug!(
+                target,
+                "Round {} coin leader revealed after {} stake: {}",
+                target,
+                stake,
+                leader
+            );
+            return Some(target);
+        }
+        None
     }
 
     fn record_rule_ready(&mut self, round: Round) -> Option<u128> {
@@ -301,7 +352,7 @@ impl State {
         let mut visited = HashSet::new();
 
         for digest in &anchor.header.virtual_edges {
-            if !self.observed.contains_key(digest) {
+            if !self.observed.contains_key(digest) && !self.ordered_digests.contains(digest) {
                 snapshot.complete = false;
                 self.fallback_evidence_waiters
                     .entry(digest.clone())
@@ -310,7 +361,10 @@ impl State {
             }
         }
         while let Some(digest) = pending.pop() {
-            if !visited.insert(digest.clone()) {
+            // The unresolved target is after the finalized output prefix.
+            // An ordered vertex and its closed causal past cannot contribute
+            // new round-(target+3) votes, and may already have been pruned.
+            if self.ordered_digests.contains(&digest) || !visited.insert(digest.clone()) {
                 continue;
             }
             let (vertex_round, virtual_edges, dependencies) = match self.observed.get(&digest) {
@@ -349,7 +403,9 @@ impl State {
                 .or_default()
                 .push(digest.clone());
             for virtual_digest in virtual_edges {
-                if !self.observed.contains_key(&virtual_digest) {
+                if !self.observed.contains_key(&virtual_digest)
+                    && !self.ordered_digests.contains(&virtual_digest)
+                {
                     snapshot.complete = false;
                     self.fallback_evidence_waiters
                         .entry(virtual_digest)
@@ -420,6 +476,7 @@ impl State {
     fn index_strong_paths(&mut self, certificate: &Certificate) -> HashSet<Round> {
         let digest = certificate.digest();
         let mut additions = HashSet::new();
+        let mut dirty = HashSet::new();
         for parent in &certificate.header.parents {
             self.observed_direct_support
                 .entry((certificate.round(), parent.clone()))
@@ -429,57 +486,58 @@ impl State {
                 .entry(parent.clone())
                 .or_default()
                 .insert(digest.clone());
-            additions.insert(parent.clone());
-            if let Some(ancestors) = self.strong_ancestors.get(parent) {
-                additions.extend(ancestors.iter().cloned());
+            if let Some(parent_block) = self.observed.get(parent) {
+                dirty.insert(parent_block.round());
+                additions.extend(parent_block.header.parents.iter().cloned());
             }
         }
-        self.propagate_strong_ancestors(digest, additions)
-    }
-
-    fn propagate_strong_ancestors(
-        &mut self,
-        source: Digest,
-        additions: HashSet<Digest>,
-    ) -> HashSet<Round> {
-        let mut pending = vec![(source, additions)];
-        let mut dirty = HashSet::new();
-        while let Some((digest, candidates)) = pending.pop() {
-            let ancestors = self.strong_ancestors.entry(digest.clone()).or_default();
-            let fresh: HashSet<_> = candidates
-                .into_iter()
-                .filter(|ancestor| ancestors.insert(ancestor.clone()))
-                .collect();
-            if fresh.is_empty() {
-                continue;
-            }
-            self.mark_fallback_digest_changed(&digest);
-            if let Some(block) = self.observed.get(&digest) {
-                let round = block.round();
-                let origin = block.origin();
-                for ancestor in &fresh {
-                    if let Some(target) = self.observed.get(ancestor) {
-                        dirty.insert(target.round());
-                    }
-                    self.observed_strong_support
-                        .entry((round, ancestor.clone()))
-                        .or_default()
-                        .insert(origin);
-                    if self.dag_digests.contains(&digest) {
-                        self.dag_strong_support
-                            .entry((round, ancestor.clone()))
-                            .or_default()
-                            .insert(origin);
-                    }
-                }
-            }
-            if let Some(children) = self.strong_children.get(&digest).cloned() {
-                for child in children {
-                    pending.push((child, fresh.clone()));
-                }
+        self.index_two_hop_ancestors(digest.clone(), additions, &mut dirty);
+        // A late intermediate affects its immediate children only (exact 2-hop
+        // strong paths for Rule 2). Deeper Rule-3 checks run bounded on-demand BFS.
+        if let Some(children) = self.strong_children.get(&digest).cloned() {
+            let parents: HashSet<_> = certificate.header.parents.iter().cloned().collect();
+            for child in children {
+                self.index_two_hop_ancestors(child, parents.clone(), &mut dirty);
             }
         }
         dirty
+    }
+
+    fn index_two_hop_ancestors(
+        &mut self,
+        digest: Digest,
+        additions: HashSet<Digest>,
+        dirty: &mut HashSet<Round>,
+    ) {
+        let ancestors = self.two_hop_ancestors.entry(digest.clone()).or_default();
+        let fresh: Vec<_> = additions
+            .into_iter()
+            .filter(|ancestor| ancestors.insert(ancestor.clone()))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        self.mark_fallback_digest_changed(&digest);
+        if let Some(block) = self.observed.get(&digest) {
+            let round = block.round();
+            let origin = block.origin();
+            let in_dag = self.dag_digests.contains(&digest);
+            for ancestor in fresh {
+                if let Some(target) = self.observed.get(&ancestor) {
+                    dirty.insert(target.round());
+                }
+                self.observed_strong_support
+                    .entry((round, ancestor.clone()))
+                    .or_default()
+                    .insert(origin);
+                if in_dag {
+                    self.dag_strong_support
+                        .entry((round, ancestor))
+                        .or_default()
+                        .insert(origin);
+                }
+            }
+        }
     }
 
     /// Rule 3 accepts verified GRBC data without waiting for grade 1/2. Insert
@@ -489,7 +547,7 @@ impl State {
         let mut visited = HashSet::new();
         while let Some(certificate) = pending.pop() {
             let digest = certificate.digest();
-            if !visited.insert(digest.clone()) {
+            if self.ordered_digests.contains(&digest) || !visited.insert(digest.clone()) {
                 continue;
             }
             for dependency in certificate
@@ -498,10 +556,9 @@ impl State {
                 .iter()
                 .chain(&certificate.header.weak_edges)
             {
-                // Dag membership is digest-idempotent. Shared strong/weak
-                // ancestors commonly occur in several commit-ready histories;
-                // never enqueue or insert an ancestor that is already present.
-                if self.dag_digests.contains(dependency) {
+                // Grade-two admission no longer proves complete causal history.
+                // Traverse even Dag ancestors to include their now-known data.
+                if self.ordered_digests.contains(dependency) {
                     continue;
                 } else if let Some(ancestor) = self.observed.get(dependency).cloned() {
                     pending.push(ancestor);
@@ -536,23 +593,7 @@ impl State {
             .and_then(|blocks| blocks.get(&origin))
             .map_or(true, |(candidate, _)| candidate != &digest);
         if inserted {
-            let missing: HashSet<_> = certificate
-                .header
-                .parents
-                .iter()
-                .chain(&certificate.header.weak_edges)
-                .filter(|dependency| !self.dag_digests.contains(*dependency))
-                .cloned()
-                .collect();
-            for dependency in &missing {
-                self.dependency_waiters
-                    .entry(dependency.clone())
-                    .or_default()
-                    .insert(digest.clone());
-            }
-            self.missing_dependencies
-                .insert(digest.clone(), missing.len());
-            if missing.is_empty() && self.grade_two.contains(&digest) {
+            if self.grade_two.contains(&digest) {
                 self.promotion_queue.push_back(digest.clone());
             }
         }
@@ -608,7 +649,7 @@ impl State {
         if round >= 3 {
             self.dirty_leaders.insert(round - 2);
         }
-        if let Some(ancestors) = self.strong_ancestors.get(&digest) {
+        if let Some(ancestors) = self.two_hop_ancestors.get(&digest) {
             for ancestor in ancestors {
                 self.dag_strong_support
                     .entry((round, ancestor.clone()))
@@ -628,39 +669,22 @@ impl State {
                 .or_default()
                 .insert(origin);
         }
-        if let Some(waiters) = self.dependency_waiters.remove(&digest) {
-            for waiter in waiters {
-                if let Some(missing) = self.missing_dependencies.get_mut(&waiter) {
-                    *missing = missing.saturating_sub(1);
-                    if *missing == 0 && self.grade_two.contains(&waiter) {
-                        self.promotion_queue.push_back(waiter);
-                    }
-                }
-            }
-        }
         self.wake_pending(round);
     }
 
     fn mark_grade_two(&mut self, digest: Digest) -> bool {
         let inserted = self.grade_two.insert(digest.clone());
-        if inserted
-            && self.missing_dependencies.get(&digest) == Some(&0)
-            && self.observed.contains_key(&digest)
-        {
+        if inserted && self.observed.contains_key(&digest) {
             self.promotion_queue.push_back(digest);
         }
         inserted
     }
 
-    /// Event-driven VDag promotion. A dependency insertion decrements only its
-    /// direct waiters and queues newly ready grade-2 blocks.
+    /// Promote local grade-2 blocks without waiting for strong/weak history.
     fn promote_ready(&mut self) -> Vec<Certificate> {
         let mut promoted = Vec::new();
         while let Some(digest) = self.promotion_queue.pop_front() {
-            if self.dag_digests.contains(&digest)
-                || !self.grade_two.contains(&digest)
-                || self.missing_dependencies.get(&digest) != Some(&0)
-            {
+            if self.dag_digests.contains(&digest) || !self.grade_two.contains(&digest) {
                 continue;
             }
             let certificate = match self.observed.get(&digest).cloned() {
@@ -668,16 +692,13 @@ impl State {
                 None => continue,
             };
             self.promote_to_dag(certificate.clone());
-            self.missing_dependencies.remove(&digest);
             promoted.push(certificate);
         }
         promoted
     }
 
     fn predecessor_resolved(&self, round: Round) -> bool {
-        round > 0
-            && (self.committed_leaders.contains(&(round - 1))
-                || self.skipped_leaders.contains(&(round - 1)))
+        round > 0 && self.finalized_round == round - 1
     }
 
     fn wake_pending(&mut self, round: Round) {
@@ -698,7 +719,18 @@ impl State {
     /// ordered sequence. Repeating full-map retain for every certificate made
     /// a large commit batch quadratic even after `order_dag` became linear.
     fn update(&mut self, certificates: &[Certificate], gc_depth: Round) {
+        let mut frontier_changed = false;
         for certificate in certificates {
+            let digest = certificate.digest();
+            if self.ordered_digests.insert(digest.clone()) {
+                if !frontier_changed {
+                    self.fallback_evidence_version = self.fallback_evidence_version.wrapping_add(1);
+                    frontier_changed = true;
+                }
+                // Reuse the existing reverse indexes: only anchors whose
+                // traversed or missing evidence became ordered need a retry.
+                self.mark_fallback_digest_changed(&digest);
+            }
             self.last_committed
                 .entry(certificate.origin())
                 .and_modify(|r| *r = max(*r, certificate.round()))
@@ -709,18 +741,31 @@ impl State {
         self.last_committed_round = last_committed_round;
 
         let last_committed = &self.last_committed;
-        self.dag.retain(|r, authorities| {
-            authorities.retain(|name, _| last_committed.get(name).map_or(true, |round| r >= round));
-            !authorities.is_empty() && *r + gc_depth >= last_committed_round
+        let ordered_digests = &self.ordered_digests;
+        for dag in [&mut self.dag, &mut self.vdag] {
+            dag.retain(|r, authorities| {
+                authorities.retain(|name, (digest, _)| {
+                    !ordered_digests.contains(digest)
+                        || (last_committed.get(name).map_or(true, |round| r >= round)
+                            && *r + gc_depth >= last_committed_round)
+                });
+                !authorities.is_empty()
+            });
+        }
+        // Unordered data can still be a later weak ancestor or virtual
+        // evidence, regardless of its age or a newer block from its author.
+        // Only exact output closes that obligation; retain header metadata
+        // until then while continuing to prune old ordered history.
+        self.observed.retain(|digest, certificate| {
+            !ordered_digests.contains(digest)
+                || certificate.round() + gc_depth >= last_committed_round
         });
-        self.vdag.retain(|r, authorities| {
-            authorities.retain(|name, _| last_committed.get(name).map_or(true, |round| r >= round));
-            !authorities.is_empty() && *r + gc_depth >= last_committed_round
-        });
-        self.observed
-            .retain(|_, certificate| certificate.round() + gc_depth >= last_committed_round);
         let observed_digests: HashSet<_> = self.observed.keys().cloned().collect();
-        self.strong_ancestors
+        self.observed_by_round.retain(|_, row| {
+            row.retain(|_, digest| observed_digests.contains(digest));
+            !row.is_empty()
+        });
+        self.two_hop_ancestors
             .retain(|digest, _| observed_digests.contains(digest));
         self.strong_children.retain(|digest, children| {
             children.retain(|child| observed_digests.contains(child));
@@ -743,17 +788,15 @@ impl State {
         self.dag_by_digest
             .retain(|digest, _| live_digests.contains(digest));
         self.dag_digests = live_digests;
-        self.missing_dependencies
-            .retain(|digest, _| observed_digests.contains(digest));
-        self.dependency_waiters.retain(|_, waiters| {
-            waiters.retain(|digest| observed_digests.contains(digest));
-            !waiters.is_empty()
-        });
         self.promotion_queue
             .retain(|digest| observed_digests.contains(digest));
         let dag_digests = &self.dag_digests;
-        self.forced_history_waiters
-            .retain(|digest, _| !dag_digests.contains(digest));
+        let committed = &self.committed_leaders;
+        let skipped = &self.skipped_leaders;
+        self.forced_history_waiters.retain(|digest, owners| {
+            owners.retain(|round| !committed.contains(round) && !skipped.contains(round));
+            !owners.is_empty() && !dag_digests.contains(digest)
+        });
         self.adversarial_leaders
             .retain(|round, _| *round + gc_depth >= last_committed_round);
         self.deferred_rule_one
@@ -781,6 +824,10 @@ impl State {
             !anchors.is_empty()
         });
         self.leader_commit_rules
+            .retain(|round, _| *round + gc_depth >= last_committed_round);
+        self.coin_shares
+            .retain(|round, _| *round + gc_depth >= last_committed_round);
+        self.revealed_coin_leaders
             .retain(|round, _| *round + gc_depth >= last_committed_round);
         #[cfg(feature = "benchmark")]
         self.rule_order_ready_at
@@ -827,7 +874,10 @@ impl Consensus {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
         let authorities: Vec<_> = self.committee.authorities.keys().cloned().collect();
-        let leader = self.ordering_leader_authority(round);
+        let leader = match self.revealed_leader_authority(round, state) {
+            Some(leader) => leader,
+            None => return false,
+        };
         let selected =
             primary::adversary::selected(&leader, &authorities, round, faults, seed, None);
         state.adversarial_leaders.insert(round, selected);
@@ -846,7 +896,10 @@ impl Consensus {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
-        let leader = self.ordering_leader_authority(round);
+        let leader = match self.revealed_leader_authority(round, state) {
+            Some(leader) => leader,
+            None => return false,
+        };
         let deferred = faults > 0 && primary::adversary::defer_to_rule_two(&leader, round, seed);
         state.deferred_rule_one.insert(round, deferred);
         deferred
@@ -879,6 +932,25 @@ impl Consensus {
         tx_primary: Sender<ConsensusCommand>,
         tx_output: Sender<Certificate>,
     ) {
+        Self::spawn_with_coin_leader(
+            committee,
+            gc_depth,
+            rx_primary,
+            tx_primary,
+            tx_output,
+            cfg!(not(test)),
+        );
+    }
+
+    #[cfg(test)]
+    pub fn spawn_with_coin_leader(
+        committee: Committee,
+        gc_depth: Round,
+        rx_primary: Receiver<ConsensusMessage>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Certificate>,
+        use_coin_leader: bool,
+    ) {
         tokio::spawn(async move {
             Self {
                 committee: committee.clone(),
@@ -888,7 +960,30 @@ impl Consensus {
                 tx_output: OutputSender::Individual(tx_output),
                 genesis: Certificate::genesis(&committee),
             }
-            .run()
+            .run_with_coin_leader(use_coin_leader)
+            .await;
+        });
+    }
+
+    #[cfg(not(test))]
+    fn spawn_with_coin_leader(
+        committee: Committee,
+        gc_depth: Round,
+        rx_primary: Receiver<ConsensusMessage>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Certificate>,
+        use_coin_leader: bool,
+    ) {
+        tokio::spawn(async move {
+            Self {
+                committee: committee.clone(),
+                gc_depth,
+                rx_primary,
+                tx_primary,
+                tx_output: OutputSender::Individual(tx_output),
+                genesis: Certificate::genesis(&committee),
+            }
+            .run_with_coin_leader(use_coin_leader)
             .await;
         });
     }
@@ -912,14 +1007,38 @@ impl Consensus {
                 tx_output: OutputSender::Batch(tx_output),
                 genesis: Certificate::genesis(&committee),
             }
-            .run()
+            .run_with_coin_leader(cfg!(not(test)))
             .await;
         });
     }
 
-    async fn run(&mut self) {
+    /// Production entry point with separate GradeOne/GradeTwo ingress channels
+    /// ordered via `GradeInputs`, matching Orca-B's ingress pipeline.
+    pub fn spawn_batch_with_grade_ingress(
+        committee: Committee,
+        gc_depth: Round,
+        rx_primary: Receiver<GradeEnvelope<ConsensusMessage>>,
+        tx_primary: Sender<ConsensusCommand>,
+        tx_output: Sender<Vec<Certificate>>,
+        rx_grade_one: Receiver<GradeEnvelope<Certificate>>,
+        rx_grade_two: Receiver<GradeEnvelope<Certificate>>,
+    ) {
+        let (tx_merged, rx_merged) = mpsc::channel(1_000);
+        let mut grades = GradeInputs::new(rx_primary, rx_grade_one, rx_grade_two);
+        tokio::spawn(async move {
+            while let Some((message, _)) = grades.recv().await {
+                if tx_merged.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self::spawn_batch(committee, gc_depth, rx_merged, tx_primary, tx_output);
+    }
+
+    async fn run_with_coin_leader(&mut self, use_coin_leader: bool) {
         // The consensus state (everything else is immutable).
         let mut state = State::new(self.genesis.clone());
+        state.use_coin_leader = use_coin_leader;
 
         // Consensus decides and updates its deterministic state without ever
         // waiting for bounded cleanup/application channels. One writer task
@@ -1001,9 +1120,16 @@ impl Consensus {
                     continue;
                 }
             };
-            if let ConsensusMessage::RoundAdvanced(round) = message {
-                self.advance_commit_checks(round, &mut state).await;
-                continue;
+            match message {
+                ConsensusMessage::RoundAdvanced(round)
+                | ConsensusMessage::ProposerJump { to: round, .. } => {
+                    self.advance_commit_checks(round, &mut state).await;
+                    continue;
+                }
+                ConsensusMessage::Aba(_, _) | ConsensusMessage::AbaBatch(_, _) => {
+                    continue;
+                }
+                _ => {}
             }
             let (
                 observed_round,
@@ -1012,12 +1138,18 @@ impl Consensus {
                 dirtied_by_history,
                 promoted,
                 first_observation,
+                newly_revealed,
             ) = match message {
-                ConsensusMessage::RoundAdvanced(_) => unreachable!(),
-                ConsensusMessage::Observed(header) => {
+                ConsensusMessage::RoundAdvanced(_)
+                | ConsensusMessage::ProposerJump { .. }
+                | ConsensusMessage::Aba(_, _)
+                | ConsensusMessage::AbaBatch(_, _) => unreachable!(),
+                ConsensusMessage::Observed(header, _)
+                | ConsensusMessage::Recovered(header, _) => {
                     if header.round % 2 == 0 {
                         trace!("Observed valid pre-certificate block {:?}", header);
                     }
+                    let revealed = state.record_coin_share(&header, &self.committee);
                     let round = header.round;
                     let origin = header.author;
                     // This is a local block container, not a quorum
@@ -1029,30 +1161,32 @@ impl Consensus {
                     let digest = block.digest();
                     let first = !state.observed.contains_key(&digest);
                     let dirty = state.observe(block);
-                    (round, origin, digest, dirty, Vec::new(), first)
+                    (round, origin, digest, dirty, Vec::new(), first, revealed)
                 }
                 ConsensusMessage::GradeOne(certificate) => {
                     if certificate.round() % 2 == 0 {
                         trace!("Grade 1 delivered {:?}", certificate);
                     }
+                    let revealed = state.record_coin_share(&certificate.header, &self.committee);
                     let round = certificate.round();
                     let origin = certificate.origin();
                     let digest = certificate.digest();
                     let first = !state.observed.contains_key(&digest);
                     let (dirty, _) = state.insert_grade_one(certificate);
-                    (round, origin, digest, dirty, state.promote_ready(), first)
+                    (round, origin, digest, dirty, state.promote_ready(), first, revealed)
                 }
                 ConsensusMessage::GradeTwo(certificate) => {
                     if certificate.round() % 2 == 0 {
                         trace!("Grade 2 delivered {:?}", certificate);
                     }
+                    let revealed = state.record_coin_share(&certificate.header, &self.committee);
                     let round = certificate.round();
                     let origin = certificate.origin();
                     let digest = certificate.digest();
                     let first = !state.observed.contains_key(&digest);
                     let dirty = state.observe(certificate.clone());
                     state.mark_grade_two(digest.clone());
-                    (round, origin, digest, dirty, state.promote_ready(), first)
+                    (round, origin, digest, dirty, state.promote_ready(), first, revealed)
                 }
             };
 
@@ -1061,7 +1195,7 @@ impl Consensus {
             // A designated leader arriving after its normal checking round is
             // a precise reason to re-evaluate that leader, without scanning
             // unrelated history.
-            if observed_origin == self.ordering_leader_authority(observed_round) {
+            if Some(observed_origin) == self.revealed_leader_authority(observed_round, &state) {
                 state.dirty_leaders.insert(observed_round);
                 if let Some(anchor) = state.rule_three_anchors[(observed_round % 3) as usize] {
                     state.mark_fallback_anchor_dirty(anchor);
@@ -1073,12 +1207,14 @@ impl Consensus {
             // observed, place it and every available causal ancestor in Dag.
             self.promote_observed_pending_leader(observed_round, &mut state);
 
-            // Designation happens as soon as the round is observed, even if
-            // none of its grade-1 blocks is ready to enter Dag yet.
-            let designated = self.leader_authority(observed_round);
-            if state.leaders.insert(observed_round, designated).is_none() {
-                if observed_round % 2 == 0 {
-                    debug!("Round {} designated leader {}", observed_round, designated);
+            // Designation happens as soon as the round is observed in deterministic mode,
+            // or upon 2f+1 coin share reveal in coin leader mode.
+            if !state.use_coin_leader {
+                let designated = self.leader_authority(observed_round);
+                if state.leaders.insert(observed_round, designated).is_none() {
+                    if observed_round % 2 == 0 {
+                        debug!("Round {} designated leader {}", observed_round, designated);
+                    }
                 }
             }
 
@@ -1087,6 +1223,15 @@ impl Consensus {
             // cannot add another authority to an observed-support set.
             let mut rule_one_rounds = BTreeSet::new();
             let mut rule_two_rounds = BTreeSet::new();
+            if let Some(revealed_round) = newly_revealed {
+                state.dirty_leaders.insert(revealed_round);
+                if let Some(anchor) = state.rule_three_anchors[(revealed_round % 3) as usize] {
+                    state.mark_fallback_anchor_dirty(anchor);
+                }
+                self.promote_observed_pending_leader(revealed_round, &mut state);
+                rule_one_rounds.insert(revealed_round + 1);
+                rule_two_rounds.insert(revealed_round + 2);
+            }
             if first_observation {
                 if let Some(block) = state.observed.get(&observed_digest) {
                     if self.directly_supports_previous_leader(block, &state) {
@@ -1094,6 +1239,12 @@ impl Consensus {
                     }
                 }
                 rule_two_rounds.insert(observed_round);
+            }
+            if !promoted.is_empty() {
+                let _ = self
+                    .tx_primary
+                    .send(ConsensusCommand::Accepted(promoted.clone()))
+                    .await;
             }
             for block in promoted {
                 if self.directly_supports_previous_leader(&block, &state) {
@@ -1229,9 +1380,10 @@ impl Consensus {
         let leader_digest = leader.digest();
 
         let (observed_stake, dag_stake) = self.strong_support_stake(r, &leader_digest, state);
-        if observed_stake < self.committee.quorum_threshold()
-            && dag_stake < self.committee.validity_threshold()
-        {
+        let good_observed = state.dag_digests.contains(&leader_digest)
+            && observed_stake >= self.committee.quorum_threshold();
+        let good_accepted = dag_stake >= self.committee.validity_threshold();
+        if !good_observed && !good_accepted {
             return;
         }
 
@@ -1242,9 +1394,8 @@ impl Consensus {
             observed_stake,
             dag_stake
         );
-        // Rule 1 accepts the leader from any verified GRBC stage. Once the
-        // quorum condition succeeds, recover it and its causal history into Dag.
-        state.force_observed_history_to_dag(leader.clone(), leader_round);
+        // Accepted votes may recover a leader from any verified GRBC stage.
+        // The larger observed-only quorum requires the leader already in Dag.
         self.queue_leader_commit(leader, 1, state).await;
     }
 
@@ -1265,19 +1416,7 @@ impl Consensus {
             return;
         }
 
-        let leader_authority = self.ordering_leader_authority(leader_round);
-        let leader = state
-            .dag
-            .get(&leader_round)
-            .and_then(|round| round.get(&leader_authority))
-            .or_else(|| {
-                state
-                    .vdag
-                    .get(&leader_round)
-                    .and_then(|round| round.get(&leader_authority))
-            })
-            .map(|(_, certificate)| certificate.clone());
-        let leader = match leader {
+        let leader = match self.observed_leader(leader_round, state) {
             Some(leader) => leader,
             None => return,
         };
@@ -1292,19 +1431,8 @@ impl Consensus {
             return;
         }
 
-        if condition_three && !state.grade_two.contains(&leader_digest) {
-            sampled_debug!(
-                leader_round,
-                "Commit rule 2 forces grade 2 for {:?}",
-                leader
-            );
-            state.mark_grade_two(leader_digest.clone());
-            state.promote_ready();
-        }
-
-        // Conditions 1 and 2 normally operate on a grade-2 Leader already in
-        // Dag. Condition 3 may promote it immediately above. If dependencies
-        // still prevent promotion, the ordered pending queue retains it.
+        // GDP force-acceptance recovers the leader and its causal ancestors.
+        // It does not manufacture a local GRBC FINISH delivery.
         sampled_debug!(leader_round,
             "Leader {:?} satisfies commit rule 2: observed-strong {}, Dag-strong {}, Dag-strong-or-virtual {}",
             leader, observed_strong, dag_strong, dag_strong_or_virtual
@@ -1325,50 +1453,18 @@ impl Consensus {
             .get(&(q, leader_digest.clone()))
             .unwrap_or(&empty);
         let mut dag_strong_or_virtual = HashSet::new();
-        let blocks: Vec<_> = state
+        let blocks = state
             .dag
             .get(&q)
             .into_iter()
             .flat_map(|round| round.values())
-            .map(|(_, block)| block)
-            .collect();
-        // At larger committee sizes, independent virtual-path checks are CPU
-        // bound. Compute them in parallel over immutable state; merge results
-        // back into the ordered consensus state on this thread.
-        if blocks.len() >= 8 {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(blocks.len());
-            let chunk_size = (blocks.len() + workers - 1) / workers;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in blocks.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .filter_map(|block| {
-                                let origin = block.origin();
-                                (dag_strong.contains(&origin)
-                                    || self.has_two_hop_virtual_path(block, leader_digest, state))
-                                .then_some(origin)
-                            })
-                            .collect::<Vec<_>>()
-                    }));
-                }
-                for handle in handles {
-                    dag_strong_or_virtual
-                        .extend(handle.join().expect("Virtual-path worker panicked"));
-                }
-            });
-        } else {
-            for block in blocks {
-                let origin = block.origin();
-                if dag_strong.contains(&origin)
-                    || self.has_two_hop_virtual_path(block, leader_digest, state)
-                {
-                    dag_strong_or_virtual.insert(origin);
-                }
+            .map(|(_, block)| block);
+        for block in blocks {
+            let origin = block.origin();
+            if dag_strong.contains(&origin)
+                || self.has_two_hop_virtual_path(block, leader_digest, state)
+            {
+                dag_strong_or_virtual.insert(origin);
             }
         }
 
@@ -1392,9 +1488,15 @@ impl Consensus {
 
     /// Strong-path reachability over blocks observed in Dag union VDag.
     fn has_strong_path(&self, block: &Certificate, target: &Digest, state: &State) -> bool {
-        if let Some(ancestors) = state.strong_ancestors.get(&block.digest()) {
-            return ancestors.contains(target);
+        if block.header.parents.contains(target) {
+            return true;
         }
+        if let Some(ancestors) = state.two_hop_ancestors.get(&block.digest()) {
+            if ancestors.contains(target) {
+                return true;
+            }
+        }
+        let target_round = state.observed.get(target).map_or(0, Certificate::round);
         let mut pending: Vec<_> = block.header.parents.iter().cloned().collect();
         let mut visited = HashSet::new();
         while let Some(digest) = pending.pop() {
@@ -1405,7 +1507,9 @@ impl Consensus {
                 continue;
             }
             if let Some(parent) = Self::observed_certificate(&digest, state) {
-                pending.extend(parent.header.parents.iter().cloned());
+                if parent.round() > target_round {
+                    pending.extend(parent.header.parents.iter().cloned());
+                }
             }
         }
         false
@@ -1577,7 +1681,9 @@ impl Consensus {
         {
             let ready_at = state.rule_ready_at_ms[&round];
             for certificate in &ordered {
-                if certificate.origin() != self.ordering_leader_authority(certificate.round()) {
+                if Some(certificate.origin())
+                    != self.revealed_leader_authority(certificate.round(), state)
+                {
                     let digest = certificate.header.digest();
                     if let std::collections::hash_map::Entry::Vacant(entry) =
                         state.rule_order_ready_at.entry(digest)
@@ -1641,13 +1747,12 @@ impl Consensus {
             }
             let leader = self.observed_leader(target_round, state);
             let history = state.fallback_history_snapshot(&anchor);
-            if !history.complete {
-                if leader.is_none() {
-                    self.request_missing_leader(target_round, state).await;
-                }
-                break;
-            }
-            let leader_authority = self.ordering_leader_authority(target_round);
+            // Experimental fallback uses the available evidence immediately,
+            // even when the causal/virtual history snapshot has gaps.
+            let leader_authority = match self.revealed_leader_authority(target_round, state) {
+                Some(authority) => authority,
+                None => break,
+            };
             let decision_key = (anchor.round(), target_round);
             let commit = if let Some(commit) =
                 state.fallback_decision(anchor.round(), target_round, history.version)
@@ -1730,6 +1835,15 @@ impl Consensus {
     /// Retry only leaders and fallback anchors whose indexed evidence changed.
     async fn process_dirty_leaders(&mut self, state: &mut State) {
         loop {
+            // Forced causal-history admission can unblock FINISH-delivered
+            // descendants even when the triggering message is only Observed.
+            let extra_promoted = state.promote_ready();
+            if !extra_promoted.is_empty() && state.commit_tx.is_some() {
+                let _ = self
+                    .tx_primary
+                    .send(ConsensusCommand::Accepted(extra_promoted))
+                    .await;
+            }
             let dirty: Vec<_> = state.dirty_leaders.drain().collect();
             for leader_round in dirty {
                 if !state.committed_leaders.contains(&leader_round)
@@ -1742,14 +1856,27 @@ impl Consensus {
                 }
             }
             self.evaluate_dirty_fallback_anchors(state).await;
-            if state.dirty_leaders.is_empty() && state.dirty_fallback_anchors.is_empty() {
+            // Output changes the causal traversal frontier and can invalidate
+            // another lane's snapshot. Consume that work in this same event.
+            self.drain_ready_leaders(state).await;
+            if state.dirty_leaders.is_empty()
+                && state.dirty_fallback_anchors.is_empty()
+                && state.promotion_queue.is_empty()
+            {
                 break;
             }
         }
     }
 
+    fn revealed_leader_authority(&self, round: Round, state: &State) -> Option<PublicKey> {
+        if !state.use_coin_leader {
+            return Some(self.ordering_leader_authority(round));
+        }
+        state.revealed_coin_leaders.get(&round).copied()
+    }
+
     fn observed_leader(&self, round: Round, state: &State) -> Option<Certificate> {
-        let authority = self.ordering_leader_authority(round);
+        let authority = self.revealed_leader_authority(round, state)?;
         state
             .dag
             .get(&round)
@@ -1778,8 +1905,11 @@ impl Consensus {
         state.observed.get(digest)
     }
 
-    async fn send_leader_request(&mut self, round: Round) {
-        let authority = self.ordering_leader_authority(round);
+    async fn send_leader_request(&mut self, round: Round, state: &State) {
+        let authority = match self.revealed_leader_authority(round, state) {
+            Some(authority) => authority,
+            None => return,
+        };
         self.tx_primary
             .send(ConsensusCommand::LeaderRequest(round, authority))
             .await
@@ -1795,7 +1925,7 @@ impl Consensus {
         if !state.rule_three_recovery.insert(round) {
             return;
         }
-        self.send_leader_request(round).await;
+        self.send_leader_request(round, state).await;
         state
             .missing_leader_requests
             .insert(round, Instant::now() + LEADER_RETRY_DELAY);
@@ -1818,7 +1948,7 @@ impl Consensus {
                 continue;
             }
             sampled_debug!(round, "Retrying request for missing leader round {}", round);
-            self.send_leader_request(round).await;
+            self.send_leader_request(round, state).await;
             state
                 .missing_leader_requests
                 .insert(round, Instant::now() + LEADER_RETRY_DELAY);
@@ -1839,8 +1969,7 @@ impl Consensus {
 
     fn log_pending_blockers(&self, state: &State) {
         for (round, leader) in &state.pending_leaders {
-            let predecessor_ready = state.committed_leaders.contains(&(round - 1))
-                || state.skipped_leaders.contains(&(round - 1));
+            let predecessor_ready = state.predecessor_resolved(*round);
             let in_dag = state.dag_digests.contains(&leader.digest());
             if !predecessor_ready || !in_dag {
                 sampled_debug!(*round,
@@ -1860,6 +1989,7 @@ impl Consensus {
             if let Some(leader) = state.pending_leaders.get(round).cloned() {
                 let ordered = self.order_dag(&leader, state);
                 state.pending_order.insert(*round, ordered);
+                state.wake_pending(*round);
             }
         }
     }
@@ -1898,6 +2028,12 @@ impl Consensus {
 
     async fn drain_ready_leaders(&mut self, state: &mut State) {
         loop {
+            // A resolved successor cannot bypass an earlier undecided leader.
+            // Skips advance only after every earlier round has been released.
+            while state.skipped_leaders.contains(&(state.finalized_round + 1)) {
+                state.finalized_round += 1;
+                state.wake_pending(state.finalized_round + 1);
+            }
             let ready_round = match state.ready_pending.iter().next().cloned() {
                 Some(round) => {
                     state.ready_pending.remove(&round);
@@ -1922,27 +2058,23 @@ impl Consensus {
             if !state.committed_leaders.insert(ready_round) {
                 continue;
             }
+            state.finalized_round = ready_round;
             state.wake_pending(ready_round + 1);
 
             let mut sequence = state
                 .pending_order
                 .remove(&ready_round)
                 .unwrap_or_else(|| self.order_dag(&leader, state));
-            // A preordered successor may overlap with history committed by its
-            // predecessor in the meantime. Apply only the cheap watermark
-            // filter here; the expensive graph traversal remains precomputed.
-            sequence.retain(|certificate| {
-                state
-                    .last_committed
-                    .get(&certificate.origin())
-                    .map_or(true, |round| certificate.round() > *round)
-            });
-            let commit_rule = state.leader_commit_rules.remove(&ready_round).unwrap_or(3);
+            // A preordered successor may overlap with newly emitted history.
+            // A newer round from the same author does not prove this exact
+            // vertex was output: late weak ancestors must still be emitted.
+            sequence.retain(|certificate| !state.ordered_digests.contains(&certificate.digest()));
+            let _commit_rule = state.leader_commit_rules.remove(&ready_round).unwrap_or(3);
             #[cfg(feature = "benchmark")]
             info!(
                 "Commit rule stats leader {:?} rule {} outcome commit blocks {}",
                 leader.header.digest(),
-                commit_rule,
+                _commit_rule,
                 sequence.len()
             );
             let _rule_ready_at_ms =
@@ -1955,6 +2087,11 @@ impl Consensus {
                             .expect("System clock is before Unix epoch")
                             .as_millis()
                     });
+            let committed_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("System clock is before Unix epoch");
+            let _committed_at_ms = committed_at.as_millis();
+            let _committed_at_us = committed_at.as_micros();
             state.update(&sequence, self.gc_depth);
             for certificate in &sequence {
                 #[cfg(not(feature = "benchmark"))]
@@ -1964,13 +2101,18 @@ impl Consensus {
                     "Header committed round {} digest {:?} leader {}",
                     certificate.round(),
                     certificate.header.digest(),
-                    certificate.origin() == self.ordering_leader_authority(certificate.round())
+                    Some(certificate.origin())
+                        == self.revealed_leader_authority(certificate.round(), state)
                 );
                 #[cfg(feature = "benchmark")]
                 for digest in certificate.header.payload.keys() {
                     info!(
-                        "Committed {} -> {:?} @ {}",
-                        certificate.header, digest, _rule_ready_at_ms
+                        "Committed {} -> {:?} @ {} commit {} commit_us {}",
+                        certificate.header,
+                        digest,
+                        _rule_ready_at_ms,
+                        _committed_at_ms,
+                        _committed_at_us
                     );
                 }
             }
@@ -2125,6 +2267,9 @@ impl Consensus {
 
         let mut buffer = vec![leader];
         while let Some(x) = buffer.pop() {
+            if state.ordered_digests.contains(&x.digest()) {
+                continue;
+            }
             sampled_debug!(x.round(), "Sequencing {:?}", x);
             ordered.push(x.clone());
             // Final ordering follows only strong and weak causal history.
@@ -2133,28 +2278,21 @@ impl Consensus {
             for parent in x.header.parents.iter().chain(&x.header.weak_edges) {
                 let certificate = match state.dag_by_digest.get(parent) {
                     Some(certificate) => certificate,
-                    None => continue, // We already ordered or GC up to here.
+                    // This experiment orders only locally available history;
+                    // missing ancestors do not hold back final output.
+                    None => continue,
                 };
 
-                // We skip the certificate if we (1) already processed it or (2) we reached a round that we already
-                // committed for this authority.
-                let mut skip = already_ordered.contains(parent);
-                skip |= state
-                    .last_committed
-                    .get(&certificate.origin())
-                    .map_or_else(|| false, |r| certificate.round() <= *r);
-                if !skip {
+                if !state.ordered_digests.contains(parent) && already_ordered.insert(parent.clone())
+                {
                     buffer.push(certificate);
-                    already_ordered.insert(parent.clone());
                 }
             }
         }
 
-        // Ensure we do not commit garbage collected certificates.
-        ordered.retain(|x| x.round() + self.gc_depth >= state.last_committed_round);
-
-        // Ordering the output by round is not really necessary but it makes the commit sequence prettier.
-        ordered.sort_by_key(|x| x.round());
+        // All causal edges point to lower rounds. Round order is topological;
+        // break same-round ties by proposer as specified by Algorithm 5.
+        ordered.sort_by_key(|x| (x.round(), x.origin()));
         ordered
     }
 }
